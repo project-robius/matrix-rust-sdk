@@ -14,7 +14,6 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    ops::Not,
     sync::Arc,
 };
 
@@ -381,22 +380,23 @@ impl Caches {
             };
 
             for (thread_id, (timeline, read_receipts)) in timeline_and_read_receipts_for_threads {
-                // Update the thread summary if and only if there are new
-                // events.
-                let has_new_timeline_events = timeline.events.is_empty().not();
-
-                if has_new_timeline_events.not() && read_receipts.is_none() {
+                if timeline.events.is_empty() && read_receipts.is_none() {
                     // There are no timeline or own read receipt updates, so
                     // there is nothing to do.
                     continue;
                 }
 
+                // Update the thread summary if and only if there are new
+                // events, other than the thread root itself.
+                let update_thread_summary =
+                    timeline.events.iter().any(|event| event.event_id() != Some(&*thread_id));
+
                 let thread = self.thread(thread_id).await?;
                 thread.handle_joined_room_update(timeline, read_receipts).await?;
 
-                if has_new_timeline_events {
-                    let new_thread_summary = thread.update_thread_summary().await?;
-
+                if update_thread_summary
+                    && let Some(new_thread_summary) = thread.update_thread_summary().await?
+                {
                     room.update_thread_summary(thread.thread_id(), new_thread_summary)?;
                 }
             }
