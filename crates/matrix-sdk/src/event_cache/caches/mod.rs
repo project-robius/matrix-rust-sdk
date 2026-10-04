@@ -338,6 +338,29 @@ impl Caches {
             own_thread_read_receipts,
         } = EphemeralEvents::from_sync(room.own_user_id(), original_ephemeral);
 
+        // Threads are aggregated before the room handles this sync, while a
+        // redaction's target still says which thread it's part of.
+        let timeline_and_read_receipts_for_threads = {
+            // To aggregate the timelines for threads, we need to lookup in
+            // the room cache and the thread caches. We acquire a read lock
+            // over all the caches, and select the room cache and thread
+            // cache' states.
+            let all_states_lock = states::CacheStateLock::new(
+                states::selectors::AllStatesSelector::new(room.room_id().to_owned()),
+                self.internals.state.clone(),
+            );
+            let all_states = all_states_lock.read().await?;
+
+            aggregator::aggregate_timeline_and_read_receipts_for_threads(
+                &original_timeline,
+                own_thread_read_receipts,
+                all_states.threads(),
+                all_states.room(),
+                &internals.room_version_rules.redaction,
+            )
+            .await?
+        };
+
         // Room.
         {
             room.handle_joined_room_update(
@@ -359,27 +382,6 @@ impl Caches {
 
         // Threads.
         {
-            let timeline_and_read_receipts_for_threads = {
-                // To aggregate the timelines for threads, we need to lookup in
-                // the room cache and the thread caches. We acquire a read lock
-                // over all the caches, and select the room cache and thread
-                // cache' states.
-                let all_states_lock = states::CacheStateLock::new(
-                    states::selectors::AllStatesSelector::new(room.room_id().to_owned()),
-                    self.internals.state.clone(),
-                );
-                let all_states = all_states_lock.read().await?;
-
-                aggregator::aggregate_timeline_and_read_receipts_for_threads(
-                    &original_timeline,
-                    own_thread_read_receipts,
-                    all_states.threads(),
-                    all_states.room(),
-                    &internals.room_version_rules.redaction,
-                )
-                .await?
-            };
-
             for (thread_id, (timeline, read_receipts)) in timeline_and_read_receipts_for_threads {
                 // Update the thread summary if and only if there are new
                 // events.
@@ -459,6 +461,29 @@ impl Caches {
             ambiguity_changes,
         } = updates;
 
+        // Threads are aggregated before the room handles this sync, while a
+        // redaction's target still says which thread it's part of.
+        let timeline_and_read_receipts_for_threads = {
+            // To aggregate the timelines for threads, we need to lookup in
+            // the room cache and the thread caches. We acquire a read lock
+            // over all the caches, and select the room cache and thread
+            // cache' states.
+            let all_caches_states_lock = states::CacheStateLock::new(
+                states::selectors::AllStatesSelector::new(room.room_id().to_owned()),
+                self.internals.state.clone(),
+            );
+            let all_caches_states = all_caches_states_lock.read().await?;
+
+            aggregator::aggregate_timeline_and_read_receipts_for_threads(
+                &original_timeline,
+                BTreeMap::new(),
+                all_caches_states.threads(),
+                all_caches_states.room(),
+                &internals.room_version_rules.redaction,
+            )
+            .await?
+        };
+
         // Room.
         {
             room.handle_left_room_update(original_timeline.clone(), ambiguity_changes).await?;
@@ -466,27 +491,6 @@ impl Caches {
 
         // Threads.
         {
-            let timeline_and_read_receipts_for_threads = {
-                // To aggregate the timelines for threads, we need to lookup in
-                // the room cache and the thread caches. We acquire a read lock
-                // over all the caches, and select the room cache and thread
-                // cache' states.
-                let all_caches_states_lock = states::CacheStateLock::new(
-                    states::selectors::AllStatesSelector::new(room.room_id().to_owned()),
-                    self.internals.state.clone(),
-                );
-                let all_caches_states = all_caches_states_lock.read().await?;
-
-                aggregator::aggregate_timeline_and_read_receipts_for_threads(
-                    &original_timeline,
-                    BTreeMap::new(),
-                    all_caches_states.threads(),
-                    all_caches_states.room(),
-                    &internals.room_version_rules.redaction,
-                )
-                .await?
-            };
-
             for (thread_id, (timeline, _read_receipts)) in timeline_and_read_receipts_for_threads {
                 let thread = self.thread(thread_id).await?;
                 thread.handle_left_room_update(timeline).await?;
