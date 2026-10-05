@@ -330,37 +330,42 @@ async fn test_an_utd_from_the_event_cache_as_a_paginated_item_is_decrypted() {
     // but let's test everything :-).
     assert!(reached_start);
 
-    assert_next_matches_with_timeout!(updates_stream, 250, updates => {
-        assert_eq!(updates.len(), 1, "We get the start of timeline item");
+    // Pagination waits until the timeline has the paginated events, so the UTD
+    // shows up before the start of the timeline. Then it gets decrypted.
+    let mut updates = Vec::new();
+    while let Ok(Some(batch)) = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        futures_util::StreamExt::next(&mut updates_stream),
+    )
+    .await
+    {
+        updates.extend(batch);
+    }
 
-        assert_matches!(&updates[0], VectorDiff::PushFront { value } => {
-            assert!(value.is_timeline_start());
+    // UTD! UTD!
+    assert_matches!(&updates[0], VectorDiff::Insert { index: 1, value: event } => {
+        assert_matches!(event.as_event(), Some(event) => {
+            assert_eq!(event.event_id().unwrap().as_str(), "$ev0");
+            assert!(event.content().is_unable_to_decrypt());
         });
     });
 
-    // Now, let's look at the updates. We must observe an update reflecting the
-    // UTD has entered the `Timeline`.
-    assert_next_matches_with_timeout!(updates_stream, 250, updates => {
-        assert_eq!(updates.len(), 2, "Expecting 2 updates from the `Timeline`");
+    let mut items = initial_updates;
+    for update in updates {
+        update.apply(&mut items);
+    }
 
-        // UTD! UTD!
-        assert_matches!(&updates[0], VectorDiff::Insert { index: 2, value: event } => {
-            assert_matches!(event.as_event(), Some(event) => {
-                assert_eq!(event.event_id().unwrap().as_str(), "$ev0");
-                assert!(event.content().is_unable_to_decrypt());
-            });
-        });
-
-        // UTD is decrypted now!
-        assert_matches!(&updates[1], VectorDiff::Set { index: 2, value: event } => {
-            assert_matches!(event.as_event(), Some(event) => {
-                assert_eq!(event.event_id().unwrap().as_str(), "$ev0");
-                assert_matches!(event.content().as_message(), Some(message) => {
-                    assert_eq!(message.body(), "It's a secret to everybody");
-                });
-            });
+    // UTD is decrypted now, and we have the start of the timeline.
+    assert_eq!(items.len(), 4);
+    assert!(items[0].is_timeline_start());
+    assert!(items[1].is_date_divider());
+    assert_matches!(items[2].as_event(), Some(event) => {
+        assert_eq!(event.event_id().unwrap().as_str(), "$ev0");
+        assert_matches!(event.content().as_message(), Some(message) => {
+            assert_eq!(message.body(), "It's a secret to everybody");
         });
     });
+    assert_eq!(items[3].as_event().unwrap().event_id().unwrap().as_str(), "$ev1");
 
     // That's all folks!
     assert_pending!(updates_stream);
