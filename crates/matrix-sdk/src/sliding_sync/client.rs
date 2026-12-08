@@ -314,6 +314,7 @@ impl Client {
             .process_sliding_sync(
                 response,
                 requested_required_states,
+                false,
                 &self.base_client().state_store_lock().lock().await,
             )
             .await?;
@@ -385,6 +386,7 @@ impl SlidingSyncResponseProcessor {
         &mut self,
         response: &http::Response,
         requested_required_states: &RequestedRequiredStates,
+        syncs_thread_subscriptions: bool,
         state_store_guard: &MutexGuard<'_, ()>,
     ) -> Result<()> {
         subscribe_to_room_latest_events(&self.client, response.rooms.keys()).await;
@@ -399,7 +401,12 @@ impl SlidingSyncResponseProcessor {
         let mut sync_response = self
             .client
             .base_client()
-            .process_sliding_sync(response, requested_required_states, state_store_guard)
+            .process_sliding_sync(
+                response,
+                requested_required_states,
+                syncs_thread_subscriptions,
+                state_store_guard,
+            )
             .await?;
 
         handle_receipts_extension(&self.client, response, &mut sync_response, state_store_guard)
@@ -989,6 +996,7 @@ mod tests {
                 .handle_room_response(
                     &response,
                     &RequestedRequiredStates::default(),
+                    false,
                     &state_store_guard,
                 )
                 .await
@@ -1034,6 +1042,7 @@ mod tests {
                 .handle_room_response(
                     &response,
                     &RequestedRequiredStates::default(),
+                    false,
                     &state_store_guard,
                 )
                 .await

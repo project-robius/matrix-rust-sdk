@@ -20,7 +20,8 @@ use std::{
 
 use eyeball::Subscriber;
 use matrix_sdk_base::{
-    linked_chunk::OwnedLinkedChunkId, serde_helpers::extract_thread_root_from_content,
+    linked_chunk::OwnedLinkedChunkId,
+    serde_helpers::{extract_thread_root, extract_thread_root_from_content},
 };
 use ruma::{OwnedEventId, OwnedTransactionId, OwnedUserId, RoomId};
 use tokio::{
@@ -39,6 +40,7 @@ use super::{
 use crate::{
     client::WeakClient,
     event_cache::caches::room::LinkedChunkUpdateSender,
+    room::PushContext,
     send_queue::{LocalEchoContent, RoomSendQueueUpdate, SendQueueUpdate},
 };
 
@@ -378,25 +380,22 @@ async fn handle_thread_subscriber_linked_chunk_update(
 
     let thread_root = thread_root.clone();
 
-    let mut new_events = up.events().peekable();
+    // Only a reply in this thread can cause an automatic subscription, since
+    // the server rejects any other event as the cause.
+    let mut new_replies = up
+        .events()
+        .filter(|ev| extract_thread_root(ev.raw()).as_ref() == Some(&thread_root))
+        .peekable();
 
-    if new_events.peek().is_none() {
-        // No new events, nothing to do.
+    if new_replies.peek().is_none() {
+        // No new replies, nothing to do.
         return true;
     }
 
-    // This `PushContext` is going to be used to compute whether an in-thread
-    // event would trigger a mention.
-    //
-    // Of course, we're not interested in an in-thread event causing a mention,
-    // because it's part of a thread we've subscribed to. So the `PushContext`
-    // must not include the check for thread subscriptions (otherwise it would
-    // be impossible to subscribe to new threads).
-
-    let with_thread_subscriptions = false;
-
-    let Some(push_context) = room
-        .push_context_internal(with_thread_subscriptions)
+    // MSC4306 counts an in-thread event as a mention if the push rules notify
+    // for it in an unsubscribed thread, so every thread is unsubscribed here.
+    let Some(push_condition_room_ctx) = room
+        .push_condition_room_ctx_internal(false)
         .await
         .inspect_err(|err| {
             warn!("Failed to get push context for threads: {err}");
@@ -408,12 +407,25 @@ async fn handle_thread_subscriber_linked_chunk_update(
         return true;
     };
 
+    let push_rules = match client.account().push_rules().await {
+        Ok(push_rules) => push_rules,
+        Err(err) => {
+            warn!("Failed to get push rules for threads: {err}");
+            return true;
+        }
+    };
+
+    let push_context = PushContext::new(
+        push_condition_room_ctx.with_has_thread_subscription_fn(|_| Box::pin(async { false })),
+        push_rules,
+    );
+
     let mut subscribe_up_to = None;
 
-    // Find if there's an event that would trigger a mention for the current
-    // user, iterating from the end of the new events towards the oldest, so we
-    // can find the most recent event to subscribe to.
-    for ev in new_events.rev() {
+    // Find if there's a reply that would trigger a mention for the current
+    // user, iterating from the end of the new replies towards the oldest, so
+    // we can find the most recent reply to subscribe to.
+    for ev in new_replies.rev() {
         if push_context.for_event(ev.raw()).await.into_iter().any(|action| action.should_notify()) {
             let Some(event_id) = ev.event_id() else {
                 // Shouldn't happen.

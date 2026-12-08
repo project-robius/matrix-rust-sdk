@@ -19,7 +19,7 @@ use matrix_sdk::{
 use matrix_sdk_base::event_cache::Gap;
 use matrix_sdk_test::{JoinedRoomBuilder, TestRoom, User, async_test, event_factory::EventFactory};
 use ruma::{
-    OwnedEventId, OwnedRoomId, event_id,
+    OwnedEventId, OwnedRoomId, UserId, event_id,
     events::{
         AnySyncTimelineEvent, Mentions, room::message::RoomMessageEventContentWithoutRelation,
     },
@@ -562,6 +562,21 @@ struct ThreadSubscriptionTestSetup {
 /// Note that no events are synced yet. The thread root event is not returned,
 /// only its ID.
 async fn thread_subscription_test_setup() -> ThreadSubscriptionTestSetup {
+    // Override push rules so that only an intentional mention causes a
+    // notification.
+    thread_subscription_test_setup_with_push_rules(|own_user_id| {
+        let mut push_rules = Ruleset::default();
+        push_rules.override_.insert(ConditionalPushRule::is_user_mention(own_user_id));
+        push_rules
+    })
+    .await
+}
+
+/// Like [`thread_subscription_test_setup`], with the push rules that
+/// `make_push_rules` returns for the current user.
+async fn thread_subscription_test_setup_with_push_rules(
+    make_push_rules: impl FnOnce(&UserId) -> Ruleset,
+) -> ThreadSubscriptionTestSetup {
     let server = MatrixMockServer::new().await;
 
     // Make sure to advertise support for thread subscriptions.
@@ -595,11 +610,7 @@ async fn thread_subscription_test_setup() -> ThreadSubscriptionTestSetup {
     let own_user_id = client.user_id().unwrap();
     let f = EventFactory::new().room(room_id).sender(User::Alice);
     let member = f.member(own_user_id).sender(own_user_id);
-
-    // Override push rules so that only an intentional mention causes a
-    // notification.
-    let mut push_rules = Ruleset::default();
-    push_rules.override_.insert(ConditionalPushRule::is_user_mention(own_user_id));
+    let push_rules = make_push_rules(own_user_id);
 
     server
         .mock_sync()
@@ -647,10 +658,9 @@ async fn thread_subscription_test_setup() -> ThreadSubscriptionTestSetup {
     }
 }
 
-#[async_test]
-async fn test_auto_subscribe_thread_via_sync() {
-    let mut s = thread_subscription_test_setup().await;
-
+/// Syncs the setup's events, and checks that they subscribe the user to the
+/// thread automatically, up to the reply that mentions them.
+async fn assert_subscribes_up_to_mention(mut s: ThreadSubscriptionTestSetup) {
     // (The endpoint will be called for the current thread, and with an
     // automatic subscription up to the given event ID.)
     s.server
@@ -665,9 +675,6 @@ async fn test_auto_subscribe_thread_via_sync() {
     let mut thread_subscriber_updates =
         s.client.event_cache().unwrap().subscribe_thread_subscriber_updates();
 
-    // When I receive 3 events (1 non mention, 1 mention, then 1 non mention
-    // again), from sync, I'll get subscribed to the thread because of the
-    // second event.
     s.server
         .sync_room(&s.client, JoinedRoomBuilder::new(&s.room_id).add_timeline_bulk(s.events))
         .await;
@@ -680,6 +687,14 @@ async fn test_auto_subscribe_thread_via_sync() {
     assert_let_timeout!(Ok(()) = thread_subscriber_updates.recv());
 
     // The actual check is the `mock_once` call above!
+}
+
+#[async_test]
+async fn test_auto_subscribe_thread_via_sync() {
+    // When I receive 3 events (1 non mention, 1 mention, then 1 non mention
+    // again), from sync, I'll get subscribed to the thread because of the
+    // second event.
+    assert_subscribes_up_to_mention(thread_subscription_test_setup().await).await;
 }
 
 #[async_test]
@@ -714,6 +729,56 @@ async fn test_dont_auto_subscribe_on_already_subscribed_thread() {
     sleep(Duration::from_millis(200)).await;
 
     // The actual check is the `expect` call above!
+}
+
+#[async_test]
+async fn test_auto_subscribe_thread_on_mention_with_default_push_rules() {
+    // The plain replies after the mention match the unsubscribed thread rule,
+    // so the subscription goes up to the mention.
+    let s = thread_subscription_test_setup_with_push_rules(Ruleset::server_default).await;
+    assert_subscribes_up_to_mention(s).await;
+}
+
+#[async_test]
+async fn test_auto_subscribe_thread_on_mention_before_a_poll_end() {
+    let mut s = thread_subscription_test_setup_with_push_rules(Ruleset::server_default).await;
+
+    // The poll end notifies, but it relates to the poll instead of being in the
+    // thread, so the subscription still goes up to the mention.
+    let poll_start_id = event_id!("$poll_start");
+    let poll_start = s
+        .factory
+        .poll_start("Lunch?", "Lunch?", vec!["Yes", "No"])
+        .in_thread(&s.thread_root, &s.mention_event_id)
+        .event_id(poll_start_id)
+        .into();
+    let poll_end = s.factory.poll_end("The poll has ended.", poll_start_id).into();
+    s.events.extend([poll_start, poll_end]);
+
+    assert_subscribes_up_to_mention(s).await;
+}
+
+#[async_test]
+async fn test_dont_auto_subscribe_thread_on_plain_replies_with_default_push_rules() {
+    let mut s = thread_subscription_test_setup_with_push_rules(Ruleset::server_default).await;
+
+    s.server.mock_room_put_thread_subscription().ok().expect(0).mount().await;
+
+    // Sync only the replies that don't mention the user.
+    let mut plain_replies = s.events;
+    plain_replies.remove(1);
+    s.server
+        .sync_room(&s.client, JoinedRoomBuilder::new(&s.room_id).add_timeline_bulk(plain_replies))
+        .await;
+
+    assert_let_timeout!(
+        Ok(RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { .. })) =
+            s.subscriber.recv()
+    );
+
+    // Let a bit of time for the background thread subscriber task to process
+    // the update.
+    sleep(Duration::from_millis(200)).await;
 }
 
 #[async_test]
@@ -797,16 +862,18 @@ async fn test_auto_subscribe_on_thread_paginate() {
     assert!(thread_subscriber_updates.is_empty());
 }
 
-#[async_test]
-async fn test_auto_subscribe_on_thread_paginate_root_event() {
-    // In this scenario, the root of a thread is the event that would cause the
-    // subscription.
-
-    let s = thread_subscription_test_setup().await;
+/// Syncs a plain reply, then paginates the thread back to its `root`, and
+/// checks that the user never gets subscribed to the thread automatically.
+async fn assert_paginating_to_root_doesnt_subscribe(
+    s: ThreadSubscriptionTestSetup,
+    root: TimelineEvent,
+) {
+    // The PUT endpoint (to subscribe to the thread) shouldn't be called.
+    s.server.mock_room_put_thread_subscription().ok().expect(0).mount().await;
 
     let event_cache = s.client.event_cache().unwrap();
 
-    let mut thread_subscriber_updates = event_cache.subscribe_thread_subscriber_updates();
+    let thread_subscriber_updates = event_cache.subscribe_thread_subscriber_updates();
 
     let thread_root_id = &s.thread_root;
     let thread_resp_id = event_id!("$thread_resp");
@@ -834,8 +901,6 @@ async fn test_auto_subscribe_on_thread_paginate_root_event() {
     assert_eq!(thread_events.len(), 1);
     assert_eq!(thread_events.remove(0).event_id(), Some(thread_resp_id));
 
-    assert!(thread_subscriber_updates.is_empty());
-
     // It's possible to paginate the thread, and this will push the thread root
     // because there's no prev-batch token.
     s.server
@@ -846,29 +911,7 @@ async fn test_auto_subscribe_on_thread_paginate_root_event() {
         .mount()
         .await;
 
-    s.server
-        .mock_room_event()
-        .match_event_id()
-        .ok(s
-            .factory
-            .text_msg("da r00t")
-            .event_id(thread_root_id)
-            .mentions(Mentions::with_user_ids(s.client.user_id().map(ToOwned::to_owned)))
-            .into())
-        .mock_once()
-        .mount()
-        .await;
-
-    // (The endpoint will be called for the current thread, and with an
-    // automatic subscription up to the given event ID.)
-    s.server
-        .mock_room_put_thread_subscription()
-        .match_automatic_event_id(thread_root_id)
-        .match_thread_id(thread_root_id.to_owned())
-        .ok()
-        .mock_once()
-        .mount()
-        .await;
+    s.server.mock_room_event().match_event_id().ok(root).mock_once().mount().await;
 
     let outcome = thread_event_cache.pagination().run_backwards_once(42).await.unwrap();
     assert!(outcome.reached_start);
@@ -878,7 +921,33 @@ async fn test_auto_subscribe_on_thread_paginate_root_event() {
         Ok(ThreadEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { .. })) =
             thread_stream.recv()
     );
-    assert_let_timeout!(Ok(()) = thread_subscriber_updates.recv());
+
+    // Let a bit of time for the background thread subscriber task to process
+    // the update.
+    sleep(Duration::from_millis(200)).await;
+    assert!(thread_subscriber_updates.is_empty());
+}
+
+#[async_test]
+async fn test_dont_auto_subscribe_on_thread_paginate_root_event() {
+    // In this scenario, the root of a thread mentions the user, but a root
+    // isn't in its own thread, so it can't cause an automatic subscription.
+    let s = thread_subscription_test_setup().await;
+    let root = s
+        .factory
+        .text_msg("da r00t")
+        .event_id(&s.thread_root)
+        .mentions(Mentions::with_user_ids(s.client.user_id().map(ToOwned::to_owned)))
+        .into();
+    assert_paginating_to_root_doesnt_subscribe(s, root).await;
+}
+
+#[async_test]
+async fn test_dont_auto_subscribe_on_thread_paginate_plain_root_with_default_push_rules() {
+    // The default push rules notify for a plain root, like for any message.
+    let s = thread_subscription_test_setup_with_push_rules(Ruleset::server_default).await;
+    let root = s.factory.text_msg("da r00t").event_id(&s.thread_root).into();
+    assert_paginating_to_root_doesnt_subscribe(s, root).await;
 }
 
 #[async_test]

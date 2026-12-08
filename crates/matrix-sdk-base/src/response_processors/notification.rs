@@ -30,6 +30,9 @@ pub struct Notification<'a> {
     pub push_rules: &'a Ruleset,
     pub notifications: &'a mut BTreeMap<OwnedRoomId, Vec<sync::Notification>>,
     pub state_store: &'a BaseStateStore,
+    /// Whether MSC4306's thread subscription conditions are checked against
+    /// the subscriptions in [`Self::state_store`].
+    pub with_thread_subscriptions: bool,
 }
 
 impl<'a> Notification<'a> {
@@ -37,8 +40,9 @@ impl<'a> Notification<'a> {
         push_rules: &'a Ruleset,
         notifications: &'a mut BTreeMap<OwnedRoomId, Vec<sync::Notification>>,
         state_store: &'a BaseStateStore,
+        with_thread_subscriptions: bool,
     ) -> Self {
-        Self { push_rules, notifications, state_store }
+        Self { push_rules, notifications, state_store, with_thread_subscriptions }
     }
 
     fn push_notification(

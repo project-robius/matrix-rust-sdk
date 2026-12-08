@@ -338,7 +338,7 @@ pub mod stripped {
         // We need to check for notifications after we have handled all state
         // events, to make sure we have the full push context.
         if let Some(push_condition_room_ctx) =
-            timeline::get_push_room_context(context, room, room_info).await?
+            timeline::get_push_room_context(context, room, room_info, &notification).await?
         {
             // Check every event again for notification.
             for event in state_events.values().flat_map(|map| map.values()) {
