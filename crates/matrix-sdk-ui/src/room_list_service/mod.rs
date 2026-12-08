@@ -118,8 +118,8 @@ pub(crate) const DEFAULT_CONNECTION_ID: &str = "room-list";
 /// The default timeline limit for the room list service.
 pub(crate) const DEFAULT_LIST_TIMELINE_LIMIT: u32 = 1;
 
-/// The default `timeline_limit` value when used with room subscriptions.
-const DEFAULT_ROOM_SUBSCRIPTION_TIMELINE_LIMIT: u32 = 20;
+/// The `timeline_limit` of the room subscriptions made by [`RoomListService`].
+pub const DEFAULT_ROOM_SUBSCRIPTION_TIMELINE_LIMIT: u32 = 20;
 
 /// The [`RoomListService`] type. See the module's documentation to learn more.
 #[derive(Debug)]
