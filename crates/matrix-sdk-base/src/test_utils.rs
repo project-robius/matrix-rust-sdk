@@ -28,11 +28,19 @@ use crate::{
 /// Create a [`BaseClient`] with the given user id, if provided, or an hardcoded
 /// one otherwise.
 pub(crate) async fn logged_in_base_client(user_id: Option<&UserId>) -> BaseClient {
+    logged_in_base_client_with_threading_support(user_id, ThreadingSupport::Disabled).await
+}
+
+/// Like [`logged_in_base_client`], with the given threading support.
+pub(crate) async fn logged_in_base_client_with_threading_support(
+    user_id: Option<&UserId>,
+    threading_support: ThreadingSupport,
+) -> BaseClient {
     let client = BaseClient::new(
         StoreConfig::new(CrossProcessLockConfig::multi_process(
             "cross-process-store-locks-holder-name",
         )),
-        ThreadingSupport::Disabled,
+        threading_support,
         DmRoomDefinition::default(),
     );
     let user_id =

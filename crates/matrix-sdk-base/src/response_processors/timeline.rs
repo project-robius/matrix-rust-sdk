@@ -25,7 +25,11 @@ use tracing::{instrument, trace, warn};
 use super::{Context, notification};
 #[cfg(feature = "e2e-encryption")]
 use super::{e2ee, verification};
-use crate::{Result, Room, RoomInfo, sync::Timeline};
+use crate::{
+    Result, Room, RoomInfo,
+    store::{StateStore as _, ThreadSubscriptionStatus},
+    sync::Timeline,
+};
 
 /// Process a set of sync timeline event, and create a [`Timeline`].
 ///
@@ -50,7 +54,8 @@ pub async fn build<'notification, 'e2ee>(
 
     let now = MilliSecondsSinceUnixEpoch::now();
     let mut timeline = Timeline::new(timeline_inputs.limited, timeline_inputs.prev_batch);
-    let mut push_condition_room_ctx = get_push_room_context(context, room, room_info).await?;
+    let mut push_condition_room_ctx =
+        get_push_room_context(context, room, room_info, &notification).await?;
     let room_id = room.room_id();
 
     for raw_event in timeline_inputs.raw_events {
@@ -131,7 +136,7 @@ pub async fn build<'notification, 'e2ee>(
                     )
                 } else {
                     push_condition_room_ctx =
-                        get_push_room_context(context, room, room_info).await?;
+                        get_push_room_context(context, room, room_info, &notification).await?;
                 }
 
                 if let Some(push_condition_room_ctx) = &push_condition_room_ctx {
@@ -224,6 +229,7 @@ pub async fn get_push_room_context(
     context: &Context,
     room: &Room,
     room_info: &RoomInfo,
+    notification: &notification::Notification<'_>,
 ) -> Result<Option<PushConditionRoomCtx>> {
     let room_id = room.room_id();
     let user_id = room.own_user_id();
@@ -245,7 +251,7 @@ pub async fn get_push_room_context(
         room.power_levels().await.ok()
     };
 
-    Ok(Some(assign!(
+    let mut push_condition_room_ctx = assign!(
         PushConditionRoomCtx::new(
             room_id.to_owned(),
             UInt::new(member_count).unwrap_or(UInt::MAX),
@@ -253,5 +259,33 @@ pub async fn get_push_room_context(
             user_display_name
         ),
         { power_levels: power_levels.map(Into::into) }
-    )))
+    );
+
+    if notification.with_thread_subscriptions {
+        let state_store = notification.state_store.clone();
+        let room_id = room_id.to_owned();
+
+        push_condition_room_ctx =
+            push_condition_room_ctx.with_has_thread_subscription_fn(move |thread_root| {
+                let state_store = state_store.clone();
+                let room_id = room_id.clone();
+
+                Box::pin(async move {
+                    match state_store.load_thread_subscription(&room_id, thread_root).await {
+                        Ok(subscription) => subscription.is_some_and(|subscription| {
+                            matches!(
+                                subscription.status,
+                                ThreadSubscriptionStatus::Subscribed { .. }
+                            )
+                        }),
+                        Err(error) => {
+                            warn!("Couldn't load a thread subscription for push rules: {error}");
+                            false
+                        }
+                    }
+                })
+            });
+    }
+
+    Ok(Some(push_condition_room_ctx))
 }

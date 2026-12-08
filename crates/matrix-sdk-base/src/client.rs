@@ -735,6 +735,9 @@ impl BaseClient {
             processors::account_data::global(&response.account_data.events);
 
         let push_rules = self.get_push_rules(&global_account_data_processor).await?;
+        // Only sliding sync keeps the thread subscriptions in the store up to
+        // date, so they can't be trusted here.
+        let with_thread_subscriptions = false;
 
         let mut room_updates = RoomUpdates::default();
         let mut notifications = Default::default();
@@ -764,6 +767,7 @@ impl BaseClient {
                     &push_rules,
                     &mut notifications,
                     &self.state_store,
+                    with_thread_subscriptions,
                 ),
                 #[cfg(feature = "e2e-encryption")]
                 &e2ee_context,
@@ -787,6 +791,7 @@ impl BaseClient {
                     &push_rules,
                     &mut notifications,
                     &self.state_store,
+                    with_thread_subscriptions,
                 ),
                 #[cfg(feature = "e2e-encryption")]
                 &e2ee_context,
@@ -806,6 +811,7 @@ impl BaseClient {
                     &push_rules,
                     &mut notifications,
                     &self.state_store,
+                    with_thread_subscriptions,
                 ),
                 #[cfg(feature = "e2e-encryption")]
                 &e2ee_context,
@@ -825,6 +831,7 @@ impl BaseClient {
                     &push_rules,
                     &mut notifications,
                     &self.state_store,
+                    with_thread_subscriptions,
                 ),
                 #[cfg(feature = "e2e-encryption")]
                 &e2ee_context,

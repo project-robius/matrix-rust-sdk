@@ -138,6 +138,7 @@ pub async fn update_any_room(
                 notification.push_rules,
                 notification.notifications,
                 notification.state_store,
+                notification.with_thread_subscriptions,
             ),
         )
         .await?;

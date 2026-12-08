@@ -26,10 +26,10 @@ use tracing::{instrument, trace};
 
 use super::BaseClient;
 use crate::{
-    RequestedRequiredStates,
+    RequestedRequiredStates, StateStoreDataKey, StateStoreDataValue, ThreadingSupport,
     error::Result,
     response_processors as processors,
-    store::{AvatarCache, ambiguity_map::AmbiguityCache},
+    store::{AvatarCache, StateStore as _, ambiguity_map::AmbiguityCache},
     sync::{RoomUpdates, SyncResponse},
 };
 
@@ -92,11 +92,14 @@ impl BaseClient {
     ///
     /// - `response` - The response that we received after a successful sliding
     ///   sync.
+    /// - `syncs_thread_subscriptions` - Whether this sliding sync keeps the
+    ///   thread subscriptions in the store up to date (MSC4308).
     #[instrument(skip_all, level = "trace")]
     pub async fn process_sliding_sync(
         &self,
         response: &http::Response,
         requested_required_states: &RequestedRequiredStates,
+        syncs_thread_subscriptions: bool,
         state_store_guard: &MutexGuard<'_, ()>,
     ) -> Result<SyncResponse> {
         let http::Response { rooms, lists, extensions, .. } = response;
@@ -125,6 +128,19 @@ impl BaseClient {
         let global_account_data_processor =
             processors::account_data::global(&extensions.account_data.global);
         let push_rules = self.get_push_rules(&global_account_data_processor).await?;
+        // Thread replies follow the room rules until the store holds every
+        // thread subscription, so a missing one can't silence its thread.
+        let with_thread_subscriptions = syncs_thread_subscriptions
+            && matches!(
+                self.threading_support,
+                ThreadingSupport::Enabled { with_subscriptions: true }
+            )
+            && self
+                .state_store
+                .get_kv_data(StateStoreDataKey::ThreadSubscriptionsCatchupTokens)
+                .await?
+                .and_then(StateStoreDataValue::into_thread_subscriptions_catchup_tokens)
+                .is_none_or(|tokens| tokens.is_empty());
 
         let mut room_updates = RoomUpdates::default();
         let mut notifications = Default::default();
@@ -157,6 +173,7 @@ impl BaseClient {
                     &push_rules,
                     &mut notifications,
                     &self.state_store,
+                    with_thread_subscriptions,
                 ),
             )
             .await?
@@ -317,16 +334,16 @@ mod tests {
     use std::collections::{BTreeMap, HashSet};
 
     use assert_matches::assert_matches;
-    use matrix_sdk_test::async_test;
-    #[cfg(feature = "unstable-msc4354")]
-    use ruma::events::AnySyncTimelineEvent;
+    use matrix_sdk_test::{async_test, event_factory::EventFactory};
     use ruma::{
         JsOption, MxcUri, OwnedRoomId, OwnedUserId, RoomAliasId, RoomId, UserId,
         api::client::sync::sync_events::UnreadNotificationsCount,
         assign, event_id,
         events::{
-            GlobalAccountDataEventContent, StateEventContent, StateEventType,
+            AnySyncTimelineEvent, GlobalAccountDataEventContent, Mentions, StateEventContent,
+            StateEventType,
             direct::{DirectEventContent, DirectUserIdentifier, OwnedDirectUserIdentifier},
+            push_rules::PushRulesEventContent,
             room::{
                 avatar::RoomAvatarEventContent,
                 canonical_alias::RoomCanonicalAliasEventContent,
@@ -338,6 +355,7 @@ mod tests {
         },
         mxc_uri, owned_event_id, owned_mxc_uri, owned_user_id,
         profile::{ProfileFieldName, UserProfileChanges, UserProfileUpdate},
+        push::{Action, NewPushRule, NewSimplePushRule, Ruleset},
         room_alias_id, room_id,
         serde::Raw,
         uint, user_id,
@@ -349,11 +367,14 @@ mod tests {
     use super::http;
     use crate::{
         BaseClient, DmRoomDefinition, EncryptionState, RequestedRequiredStates,
-        RoomInfoNotableUpdate, RoomState, SessionMeta,
+        RoomInfoNotableUpdate, RoomState, SessionMeta, StateStoreDataKey, StateStoreDataValue,
+        ThreadSubscriptionCatchupToken,
         client::ThreadingSupport,
         room::{RoomHero, RoomInfoNotableUpdateReasons},
-        store::{RoomLoadSettings, StoreConfig},
-        test_utils::logged_in_base_client,
+        store::{
+            RoomLoadSettings, StoreConfig, StoredThreadSubscription, ThreadSubscriptionStatus,
+        },
+        test_utils::{logged_in_base_client, logged_in_base_client_with_threading_support},
     };
 
     #[async_test]
@@ -371,6 +392,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -416,6 +438,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -447,6 +470,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -462,6 +486,85 @@ mod tests {
     }
 
     #[async_test]
+    async fn test_thread_subscriptions_decide_if_thread_replies_notify() {
+        let client = logged_in_base_client_with_threading_support(
+            None,
+            ThreadingSupport::Enabled { with_subscriptions: true },
+        )
+        .await;
+        let f = EventFactory::new().sender(user_id!("@bob:e.uk"));
+        let subscribed = event_id!("$subscribed");
+        let unsubscribed = event_id!("$unsubscribed");
+        let replies = || {
+            vec![
+                f.text_msg("hi").in_thread(subscribed, subscribed).into_raw_sync(),
+                f.text_msg("hi").in_thread(unsubscribed, unsubscribed).into_raw_sync(),
+                f.text_msg("hi @u")
+                    .mentions(Mentions::with_user_ids([owned_user_id!("@u:e.uk")]))
+                    .in_thread(unsubscribed, unsubscribed)
+                    .into_raw_sync(),
+            ]
+        };
+
+        let server_rules = Ruleset::server_default(user_id!("@u:e.uk"));
+        let notified = sync_thread_replies(&client, true, server_rules.clone(), replies()).await;
+        assert_eq!(notified, [true, false, true]);
+
+        // The thread rules come before the room rules, so a subscribed thread
+        // still notifies in a room set to mentions and keywords.
+        let mut mentions_only = server_rules;
+        let room_rule = NewSimplePushRule::new(room_id!("!r:e.uk").to_owned(), vec![]);
+        mentions_only.insert(NewPushRule::Room(room_rule), None, None).unwrap();
+        let notified = sync_thread_replies(&client, true, mentions_only, replies()).await;
+        assert_eq!(notified, [true, false, true]);
+    }
+
+    #[async_test]
+    async fn test_thread_subscriptions_need_opt_in_and_an_up_to_date_store() {
+        let f = EventFactory::new().sender(user_id!("@bob:e.uk"));
+        let unsubscribed = event_id!("$unsubscribed");
+        let reply = || vec![f.text_msg("hi").in_thread(unsubscribed, unsubscribed).into_raw_sync()];
+        let rules = || Ruleset::server_default(user_id!("@u:e.uk"));
+
+        // A reply in an unsubscribed thread notifies like any other message
+        // when the client didn't opt in to thread subscriptions,
+        let client = logged_in_base_client_with_threading_support(
+            None,
+            ThreadingSupport::Enabled { with_subscriptions: false },
+        )
+        .await;
+        assert_eq!(sync_thread_replies(&client, true, rules(), reply()).await, [true]);
+
+        // when the sliding sync doesn't keep them up to date,
+        let client = logged_in_base_client_with_threading_support(
+            None,
+            ThreadingSupport::Enabled { with_subscriptions: true },
+        )
+        .await;
+        assert_eq!(sync_thread_replies(&client, false, rules(), reply()).await, [true]);
+
+        // or while they're being caught up.
+        let token = ThreadSubscriptionCatchupToken { from: "from".to_owned(), to: None };
+        client
+            .state_store()
+            .set_kv_data(
+                StateStoreDataKey::ThreadSubscriptionsCatchupTokens,
+                StateStoreDataValue::ThreadSubscriptionsCatchupTokens(vec![token]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sync_thread_replies(&client, true, rules(), reply()).await, [true]);
+
+        // Once they're caught up, the unsubscribed thread silences the reply.
+        client
+            .state_store()
+            .remove_kv_data(StateStoreDataKey::ThreadSubscriptionsCatchupTokens)
+            .await
+            .unwrap();
+        assert_eq!(sync_thread_replies(&client, true, rules(), reply()).await, [false]);
+    }
+
+    #[async_test]
     async fn test_can_process_empty_sliding_sync_response() {
         let client = logged_in_base_client(None).await;
         let empty_response = http::Response::new("5".to_owned());
@@ -469,6 +572,7 @@ mod tests {
             .process_sliding_sync(
                 &empty_response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -507,6 +611,7 @@ mod tests {
             .process_sliding_sync(
                 &response_with_room(room_id, room),
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -559,6 +664,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -592,6 +698,7 @@ mod tests {
             .process_sliding_sync(
                 &response_with_room(room_id, room),
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -609,6 +716,7 @@ mod tests {
             .process_sliding_sync(
                 &response_with_room(room_id, room_response),
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -662,6 +770,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -696,6 +805,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -731,6 +841,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -779,6 +890,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -801,6 +913,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -828,6 +941,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -860,6 +974,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -900,6 +1015,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -932,6 +1048,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -975,6 +1092,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1006,6 +1124,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1033,6 +1152,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1072,6 +1192,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1097,6 +1218,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1111,6 +1233,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1142,6 +1265,7 @@ mod tests {
                 .process_sliding_sync(
                     &response,
                     &RequestedRequiredStates::default(),
+                    false,
                     &client.state_store_lock().lock().await,
                 )
                 .await
@@ -1161,6 +1285,7 @@ mod tests {
                 .process_sliding_sync(
                     &response,
                     &RequestedRequiredStates::default(),
+                    false,
                     &client.state_store_lock().lock().await,
                 )
                 .await
@@ -1201,6 +1326,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1215,6 +1341,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1242,6 +1369,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1257,6 +1385,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1272,6 +1401,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1410,6 +1540,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1443,6 +1574,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1464,6 +1596,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1491,6 +1624,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1515,6 +1649,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1545,6 +1680,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1595,6 +1731,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1642,6 +1779,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1657,6 +1795,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1682,6 +1821,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1701,6 +1841,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1738,6 +1879,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1769,6 +1911,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1796,6 +1939,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1825,6 +1969,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1886,6 +2031,7 @@ mod tests {
                 .process_sliding_sync(
                     &response,
                     &RequestedRequiredStates::default(),
+                    false,
                     &client.state_store_lock().lock().await,
                 )
                 .await
@@ -1944,6 +2090,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1989,6 +2136,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2011,6 +2159,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2057,6 +2206,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2084,6 +2234,7 @@ mod tests {
                 .process_sliding_sync(
                     &response,
                     &RequestedRequiredStates::default(),
+                    false,
                     &client.state_store_lock().lock().await,
                 )
                 .await
@@ -2105,6 +2256,7 @@ mod tests {
                 .process_sliding_sync(
                     &response,
                     &RequestedRequiredStates::default(),
+                    false,
                     &client.state_store_lock().lock().await,
                 )
                 .await
@@ -2126,6 +2278,7 @@ mod tests {
                 .process_sliding_sync(
                     &response,
                     &RequestedRequiredStates::default(),
+                    false,
                     &client.state_store_lock().lock().await,
                 )
                 .await
@@ -2154,6 +2307,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2187,6 +2341,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2217,6 +2372,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2263,6 +2419,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2301,6 +2458,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2331,6 +2489,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2377,6 +2536,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2396,6 +2556,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2429,6 +2590,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2462,6 +2624,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2474,6 +2637,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2498,6 +2662,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2540,6 +2705,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2562,6 +2728,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2592,6 +2759,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2622,6 +2790,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2672,6 +2841,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2711,6 +2881,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2737,6 +2908,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2776,6 +2948,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2807,6 +2980,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2830,6 +3004,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2852,6 +3027,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2885,6 +3061,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2901,6 +3078,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -2970,6 +3148,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &requested_required_states,
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -3028,6 +3207,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &requested_required_states,
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -3099,6 +3279,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -3119,6 +3300,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -3144,6 +3326,64 @@ mod tests {
         let mut response = http::Response::new("5".to_owned());
         response.rooms.insert(room_id.to_owned(), room);
         response
+    }
+
+    /// Syncs `replies` with the `$subscribed` thread subscribed and the
+    /// `$unsubscribed` one unsubscribed, and returns whether each one notifies.
+    async fn sync_thread_replies(
+        client: &BaseClient,
+        syncs_thread_subscriptions: bool,
+        push_rules: Ruleset,
+        replies: Vec<Raw<AnySyncTimelineEvent>>,
+    ) -> Vec<bool> {
+        let user_id = client.session_meta().unwrap().user_id.to_owned();
+        let room_id = room_id!("!r:e.uk");
+
+        let subscription = |status| StoredThreadSubscription { status, bump_stamp: None };
+        client
+            .state_store()
+            .upsert_thread_subscriptions(vec![
+                (
+                    room_id,
+                    event_id!("$subscribed"),
+                    subscription(ThreadSubscriptionStatus::Subscribed { automatic: false }),
+                ),
+                (
+                    room_id,
+                    event_id!("$unsubscribed"),
+                    subscription(ThreadSubscriptionStatus::Unsubscribed),
+                ),
+            ])
+            .await
+            .unwrap();
+
+        let mut room = http::response::Room::new();
+        set_room_joined(&mut room, &user_id);
+        room.timeline = replies;
+
+        let mut response = response_with_room(room_id, room);
+        response
+            .extensions
+            .account_data
+            .global
+            .push(make_global_account_data_event(PushRulesEventContent::new(push_rules)));
+
+        let mut sync_response = client
+            .process_sliding_sync(
+                &response,
+                &RequestedRequiredStates::default(),
+                syncs_thread_subscriptions,
+                &client.state_store_lock().lock().await,
+            )
+            .await
+            .expect("Failed to process sync");
+
+        let room = sync_response.rooms.joined.remove(room_id).unwrap();
+        room.timeline
+            .events
+            .iter()
+            .map(|event| event.push_actions().unwrap().iter().any(Action::should_notify))
+            .collect()
     }
 
     fn room_with_avatar(avatar_uri: &MxcUri, user_id: &UserId) -> http::response::Room {

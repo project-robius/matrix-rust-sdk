@@ -376,6 +376,7 @@ impl SlidingSync {
                         .handle_room_response(
                             &sliding_sync_response,
                             &requested_required_states,
+                            self.is_thread_subscriptions_enabled(),
                             &state_store_guard,
                         )
                         .await?;

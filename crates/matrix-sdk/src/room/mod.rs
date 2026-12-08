@@ -3739,21 +3739,9 @@ impl Room {
 
     /// Retrieves a [`PushContext`] that can be used to compute the push actions
     /// for events.
-    pub async fn push_context(&self) -> Result<Option<PushContext>> {
-        self.push_context_internal(self.client.enabled_thread_subscriptions().await?).await
-    }
-
-    /// Retrieves a [`PushContext`] that can be used to compute the push actions
-    /// for events, with a choice to include thread subscriptions or not, based
-    /// on the extra `with_threads_subscriptions` parameter.
     #[instrument(skip(self))]
-    pub(crate) async fn push_context_internal(
-        &self,
-        with_threads_subscriptions: bool,
-    ) -> Result<Option<PushContext>> {
-        let Some(push_condition_room_ctx) =
-            self.push_condition_room_ctx_internal(with_threads_subscriptions).await?
-        else {
+    pub async fn push_context(&self) -> Result<Option<PushContext>> {
+        let Some(push_condition_room_ctx) = self.push_condition_room_ctx().await? else {
             debug!("Could not aggregate push context");
             return Ok(None);
         };
