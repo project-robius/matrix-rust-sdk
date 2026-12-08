@@ -600,16 +600,19 @@ impl RoomSendQueue {
         SendRawEvent {
             queue: self,
             content: SerializableEventContent::from_raw(content, event_type),
+            transaction_id: None,
             #[cfg(feature = "unstable-msc4354")]
             sticky_duration: None,
         }
     }
 
-    /// Queues an already serialized event for sending it to this room.
+    /// Queues an already serialized event for sending it to this room, under
+    /// `transaction_id` if it's set, or a fresh one otherwise.
     async fn send_serialized(
         &self,
         content: SerializableEventContent,
         extra_content: Option<serde_json::Map<String, serde_json::Value>>,
+        transaction_id: Option<OwnedTransactionId>,
         #[cfg(feature = "unstable-msc4354")] sticky_duration: Option<StickyDurationMs>,
     ) -> Result<SendHandle, RoomSendQueueError> {
         let Some(room) = self.inner.room.get() else {
@@ -631,7 +634,7 @@ impl RoomSendQueue {
         };
 
         let created_at = MilliSecondsSinceUnixEpoch::now();
-        let transaction_id = self.inner.queue.push(request, created_at).await?;
+        let transaction_id = self.inner.queue.push(request, created_at, transaction_id).await?;
         trace!(%transaction_id, "manager sends a raw event to the background task");
 
         self.inner.notifier.notify_one();
@@ -674,6 +677,7 @@ impl RoomSendQueue {
             queue: self,
             content,
             extra_content: None,
+            transaction_id: None,
             #[cfg(feature = "unstable-msc4354")]
             sticky_duration: None,
         }
@@ -711,7 +715,7 @@ impl RoomSendQueue {
         };
 
         let created_at = MilliSecondsSinceUnixEpoch::now();
-        let transaction_id = self.inner.queue.push(request, created_at).await?;
+        let transaction_id = self.inner.queue.push(request, created_at, None).await?;
         trace!(%transaction_id, "manager sends a redaction event to the background task");
 
         self.inner.notifier.notify_one();
@@ -1626,21 +1630,33 @@ impl QueueStorage {
         }
     }
 
-    /// Push a new event to be sent in the queue, with a default priority of 0.
+    /// Push a new event to be sent in the queue, with a default priority of 0,
+    /// under `transaction_id` if it's set, or a fresh transaction id otherwise.
     ///
     /// Returns the transaction id chosen to identify the request.
     async fn push(
         &self,
         request: QueuedRequestKind,
         created_at: MilliSecondsSinceUnixEpoch,
+        transaction_id: Option<OwnedTransactionId>,
     ) -> Result<OwnedTransactionId, RoomSendQueueStorageError> {
-        let transaction_id = TransactionId::new();
+        let guard = self.store.lock().await;
+        let client = guard.client()?;
+        let state_store = client.state_store();
 
-        self.store
-            .lock()
-            .await
-            .client()?
-            .state_store()
+        let transaction_id = match transaction_id {
+            Some(transaction_id) => {
+                // Not every store rejects a second request with the same id.
+                let queued_requests = state_store.load_send_queue_requests(&self.room_id).await?;
+                if queued_requests.iter().any(|queued| queued.transaction_id == transaction_id) {
+                    return Err(RoomSendQueueStorageError::DuplicateTransactionId);
+                }
+                transaction_id
+            }
+            None => TransactionId::new(),
+        };
+
+        state_store
             .save_send_queue_request(
                 &self.room_id,
                 transaction_id.clone(),
@@ -3069,6 +3085,10 @@ pub enum RoomSendQueueStorageError {
     /// Trying to edit a media caption for something that's not a media.
     #[error("Can't edit a media caption when the underlying event isn't a media")]
     InvalidMediaCaptionEdit,
+
+    /// Trying to queue a request under a transaction id that's already queued.
+    #[error("A request with this transaction id is already in the queue")]
+    DuplicateTransactionId,
 }
 
 /// Extra transaction IDs useful during an upload.
@@ -3089,6 +3109,7 @@ pub struct SendEvent<'a> {
     queue: &'a RoomSendQueue,
     content: AnyMessageLikeEventContent,
     extra_content: Option<serde_json::Map<String, serde_json::Value>>,
+    transaction_id: Option<OwnedTransactionId>,
     #[cfg(feature = "unstable-msc4354")]
     sticky_duration: Option<StickyDurationMs>,
 }
@@ -3103,6 +3124,14 @@ impl<'a> SendEvent<'a> {
         extra_content: serde_json::Map<String, serde_json::Value>,
     ) -> Self {
         self.extra_content = Some(extra_content);
+        self
+    }
+
+    /// Queue the event under `transaction_id`, so the homeserver can match a
+    /// resend from this device to the original event while it still remembers
+    /// the id. Fails if a request with that id is still in the queue.
+    pub fn with_transaction_id(mut self, transaction_id: OwnedTransactionId) -> Self {
+        self.transaction_id = Some(transaction_id);
         self
     }
 
@@ -3130,6 +3159,7 @@ impl<'a> IntoFuture for SendEvent<'a> {
                 .send_serialized(
                     serialized,
                     self.extra_content,
+                    self.transaction_id,
                     #[cfg(feature = "unstable-msc4354")]
                     self.sticky_duration,
                 )
@@ -3143,11 +3173,20 @@ impl<'a> IntoFuture for SendEvent<'a> {
 pub struct SendRawEvent<'a> {
     queue: &'a RoomSendQueue,
     content: SerializableEventContent,
+    transaction_id: Option<OwnedTransactionId>,
     #[cfg(feature = "unstable-msc4354")]
     sticky_duration: Option<StickyDurationMs>,
 }
 
 impl SendRawEvent<'_> {
+    /// Queue the event under `transaction_id`, so the homeserver can match a
+    /// resend from this device to the original event while it still remembers
+    /// the id. Fails if a request with that id is still in the queue.
+    pub fn with_transaction_id(mut self, transaction_id: OwnedTransactionId) -> Self {
+        self.transaction_id = Some(transaction_id);
+        self
+    }
+
     /// Send the event as a sticky event for `duration`, clamped to one hour.
     ///
     /// Note that if the homeserver doesn't support sticky events, it will
@@ -3170,6 +3209,7 @@ impl<'a> IntoFuture for SendRawEvent<'a> {
                 .send_serialized(
                     self.content,
                     None,
+                    self.transaction_id,
                     #[cfg(feature = "unstable-msc4354")]
                     self.sticky_duration,
                 )

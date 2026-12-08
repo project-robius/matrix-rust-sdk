@@ -573,6 +573,80 @@ async fn test_smoke_raw() {
     assert!(watch.is_empty());
 }
 
+#[async_test]
+async fn test_send_with_transaction_id() {
+    let mock = MatrixMockServer::new().await;
+
+    // Mark the room as joined.
+    let room_id = room_id!("!a:b.c");
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+
+    let q = room.send_queue();
+    let mut global_watch = client.send_queue().subscribe();
+
+    let (local_echoes, mut watch) = q.subscribe().await.unwrap();
+    assert!(local_echoes.is_empty());
+    assert!(watch.is_empty());
+
+    let event_id = event_id!("$1");
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_room_send().ok(event_id).expect(2).mount().await;
+
+    // Keep the request in the queue while it's queued again.
+    client.send_queue().set_enabled(false).await;
+
+    let txn = TransactionId::new();
+    let send_handle = q
+        .send(RoomMessageEventContent::text_plain("1").into())
+        .with_transaction_id(txn.clone())
+        .await
+        .unwrap();
+    assert_eq!(send_handle.transaction_id(), txn);
+
+    let (echo_txn, _) = assert_update!((global_watch, watch) => local echo { body = "1" });
+    assert_eq!(echo_txn, txn);
+
+    let result = q
+        .send(RoomMessageEventContent::text_plain("1").into())
+        .with_transaction_id(txn.clone())
+        .await;
+    assert_matches!(
+        result,
+        Err(RoomSendQueueError::StorageError(RoomSendQueueStorageError::DuplicateTransactionId))
+    );
+
+    let raw = Raw::from_json_string(r#"{"msgtype": "m.text", "body": "1"}"#.to_owned()).unwrap();
+    let result =
+        q.send_raw(raw, "m.room.message".to_owned()).with_transaction_id(txn.clone()).await;
+    assert_matches!(
+        result,
+        Err(RoomSendQueueError::StorageError(RoomSendQueueStorageError::DuplicateTransactionId))
+    );
+    assert!(watch.is_empty());
+
+    client.send_queue().set_enabled(true).await;
+    assert_update!((global_watch, watch) => sent { txn = txn, event_id = event_id });
+
+    // Once sent, it can be queued again, and goes out with the same transaction
+    // id, so the homeserver can tell it's the same event.
+    q.send(RoomMessageEventContent::text_plain("1").into())
+        .with_transaction_id(txn.clone())
+        .await
+        .unwrap();
+    assert_update!((global_watch, watch) => local echo { body = "1" });
+    assert_update!((global_watch, watch) => sent { txn = txn, event_id = event_id });
+
+    let requests = mock.server().received_requests().await.unwrap();
+    let sent_txns = requests
+        .iter()
+        .filter_map(|request| request.url.path().split_once("/send/m.room.message/"))
+        .map(|(_, sent_txn)| sent_txn.to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(sent_txns, [txn.to_string(), txn.to_string()]);
+    assert!(watch.is_empty());
+}
+
 #[cfg(feature = "unstable-msc4354")]
 #[async_test]
 async fn test_send_sticky() {
