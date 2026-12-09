@@ -3139,6 +3139,58 @@ async fn test_send_queue_does_not_insert_event_in_the_event_cache_if_room_is_emp
 }
 
 #[async_test]
+async fn test_send_queue_does_not_insert_event_in_the_event_cache_if_it_has_it() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    let event_cache = client.event_cache();
+    event_cache.subscribe().unwrap();
+
+    let room_id = room_id!("!omelette:fromage.fr");
+    let f = EventFactory::new().room(room_id);
+
+    // The sync already brought the event the homeserver will answer the send
+    // with (e.g. for a resent transaction id), and a newer one.
+    let room = server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(
+                    f.text_msg("Hello, World!")
+                        .sender(client.user_id().unwrap())
+                        .event_id(event_id!("$1")),
+                )
+                .add_timeline_event(
+                    f.text_msg("hello").sender(user_id!("@a:b.c")).event_id(event_id!("$2")),
+                ),
+        )
+        .await;
+
+    // Give time to the Event Cache to handle the sync.
+    sleep(Duration::from_secs(1)).await;
+
+    let (room_event_cache, _drop_handles) = room.event_cache().await.unwrap();
+    let (events, room_stream) = room_event_cache.subscribe().await.unwrap();
+
+    assert_eq!(events.len(), 2);
+    assert!(room_stream.is_empty());
+
+    // Send an event in this room with the send queue.
+    server.mock_room_state_encryption().plain().mount().await;
+    server.mock_room_send().ok(event_id!("$1")).mock_once().mount().await;
+    room.send_queue()
+        .send(RoomMessageEventContent::text_plain("Hello, World!").into())
+        .await
+        .unwrap();
+
+    // Give time to the Send Queue to send the message.
+    sleep(Duration::from_secs(1)).await;
+
+    // The event stays where the sync put it, before the newer one.
+    assert!(room_stream.is_empty());
+}
+
+#[async_test]
 async fn test_backpaginate_on_a_single_event_inserted_via_send_queue_from_an_empty_room() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;

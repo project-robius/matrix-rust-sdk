@@ -435,9 +435,18 @@ impl RoomEventCacheInner {
 
     /// Handle a single event from the `SendQueue`.
     ///
-    /// The event is inserted if and only if the cache is not empty.
+    /// The event is inserted if and only if the cache is not empty, and doesn't
+    /// have that event yet.
     async fn insert_sent_event_from_send_queue(&self, event: Event) -> Result<()> {
         let state = self.state.write().await?;
+
+        // This event only stands in for the remote echo, so if we have that
+        // already, e.g. after a resend, it keeps its place and real time.
+        if let Some(event_id) = event.event_id()
+            && state.find_event(event_id).await?.is_some()
+        {
+            return Ok(());
+        }
 
         // Insert the event if the room is not empty, otherwise it can break the
         // pagination logic when detecting the start of the timeline because no

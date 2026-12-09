@@ -14,3 +14,8 @@ A sliding sync that shares its position (`SlidingSyncBuilder::share_pos`) now
 starts a new connection when the thread subscriptions extension (MSC4308) is on
 but was off for the saved position, since only a new connection gets the
 subscriptions made before the extension was on.
+
+When the event cache already has an event the send queue just sent, e.g. from a
+sync that came before the send finished, or for a resend the homeserver answered
+with the original event, the send queue no longer replaces it with its own copy,
+which moved it to the end of the room's timeline with the time of the send.
