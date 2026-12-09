@@ -209,7 +209,7 @@ impl SlidingSyncResponseProcessor {
         &mut self,
         response: &http::Response,
         requested_required_states: &RequestedRequiredStates,
-        syncs_thread_subscriptions: bool,
+        with_thread_subscriptions: bool,
         state_store_guard: &MutexGuard<'_, ()>,
     ) -> Result<()> {
         subscribe_to_room_latest_events(&self.client, response.rooms.keys()).await;
@@ -227,7 +227,7 @@ impl SlidingSyncResponseProcessor {
             .process_sliding_sync(
                 response,
                 requested_required_states,
-                syncs_thread_subscriptions,
+                with_thread_subscriptions,
                 state_store_guard,
             )
             .await?;
@@ -246,7 +246,7 @@ impl SlidingSyncResponseProcessor {
         &mut self,
         previous_pos: Option<&str>,
         thread_subs: response::ThreadSubscriptions,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let catchup_token =
             thread_subs.prev_batch.map(|prev_batch| ThreadSubscriptionCatchupToken {
                 from: prev_batch,
@@ -256,9 +256,7 @@ impl SlidingSyncResponseProcessor {
         self.client
             .thread_subscription_catchup()
             .sync_subscriptions(thread_subs.subscribed, thread_subs.unsubscribed, catchup_token)
-            .await?;
-
-        Ok(())
+            .await
     }
 
     pub async fn process_and_take_response(mut self) -> Result<SyncResponse> {

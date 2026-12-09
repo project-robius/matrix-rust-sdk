@@ -26,10 +26,10 @@ use tracing::{instrument, trace};
 
 use super::BaseClient;
 use crate::{
-    RequestedRequiredStates, StateStoreDataKey, StateStoreDataValue, ThreadingSupport,
+    RequestedRequiredStates,
     error::Result,
     response_processors as processors,
-    store::{AvatarCache, StateStore as _, ambiguity_map::AmbiguityCache},
+    store::{AvatarCache, ambiguity_map::AmbiguityCache},
     sync::{RoomUpdates, SyncResponse},
 };
 
@@ -92,14 +92,14 @@ impl BaseClient {
     ///
     /// - `response` - The response that we received after a successful sliding
     ///   sync.
-    /// - `syncs_thread_subscriptions` - Whether this sliding sync keeps the
-    ///   thread subscriptions in the store up to date (MSC4308).
+    /// - `with_thread_subscriptions` - Whether the push actions can check the
+    ///   user's thread subscriptions in the store (MSC4306).
     #[instrument(skip_all, level = "trace")]
     pub async fn process_sliding_sync(
         &self,
         response: &http::Response,
         requested_required_states: &RequestedRequiredStates,
-        syncs_thread_subscriptions: bool,
+        with_thread_subscriptions: bool,
         state_store_guard: &MutexGuard<'_, ()>,
     ) -> Result<SyncResponse> {
         let http::Response { rooms, lists, extensions, .. } = response;
@@ -128,19 +128,6 @@ impl BaseClient {
         let global_account_data_processor =
             processors::account_data::global(&extensions.account_data.global);
         let push_rules = self.get_push_rules(&global_account_data_processor).await?;
-        // Thread replies follow the room rules until the store holds every
-        // thread subscription, so a missing one can't silence its thread.
-        let with_thread_subscriptions = syncs_thread_subscriptions
-            && matches!(
-                self.threading_support,
-                ThreadingSupport::Enabled { with_subscriptions: true }
-            )
-            && self
-                .state_store
-                .get_kv_data(StateStoreDataKey::ThreadSubscriptionsCatchupTokens)
-                .await?
-                .and_then(StateStoreDataValue::into_thread_subscriptions_catchup_tokens)
-                .is_none_or(|tokens| tokens.is_empty());
 
         let mut room_updates = RoomUpdates::default();
         let mut notifications = Default::default();
@@ -367,14 +354,13 @@ mod tests {
     use super::http;
     use crate::{
         BaseClient, DmRoomDefinition, EncryptionState, RequestedRequiredStates,
-        RoomInfoNotableUpdate, RoomState, SessionMeta, StateStoreDataKey, StateStoreDataValue,
-        ThreadSubscriptionCatchupToken,
+        RoomInfoNotableUpdate, RoomState, SessionMeta,
         client::ThreadingSupport,
         room::{RoomHero, RoomInfoNotableUpdateReasons},
         store::{
             RoomLoadSettings, StoreConfig, StoredThreadSubscription, ThreadSubscriptionStatus,
         },
-        test_utils::{logged_in_base_client, logged_in_base_client_with_threading_support},
+        test_utils::logged_in_base_client,
     };
 
     #[async_test]
@@ -487,11 +473,7 @@ mod tests {
 
     #[async_test]
     async fn test_thread_subscriptions_decide_if_thread_replies_notify() {
-        let client = logged_in_base_client_with_threading_support(
-            None,
-            ThreadingSupport::Enabled { with_subscriptions: true },
-        )
-        .await;
+        let client = logged_in_base_client(None).await;
         let f = EventFactory::new().sender(user_id!("@bob:e.uk"));
         let subscribed = event_id!("$subscribed");
         let unsubscribed = event_id!("$unsubscribed");
@@ -510,6 +492,11 @@ mod tests {
         let notified = sync_thread_replies(&client, true, server_rules.clone(), replies()).await;
         assert_eq!(notified, [true, false, true]);
 
+        // Without checking the subscriptions, every reply notifies like any
+        // other message.
+        let notified = sync_thread_replies(&client, false, server_rules.clone(), replies()).await;
+        assert_eq!(notified, [true, true, true]);
+
         // The thread rules come before the room rules, so a subscribed thread
         // still notifies in a room set to mentions and keywords.
         let mut mentions_only = server_rules;
@@ -517,51 +504,6 @@ mod tests {
         mentions_only.insert(NewPushRule::Room(room_rule), None, None).unwrap();
         let notified = sync_thread_replies(&client, true, mentions_only, replies()).await;
         assert_eq!(notified, [true, false, true]);
-    }
-
-    #[async_test]
-    async fn test_thread_subscriptions_need_opt_in_and_an_up_to_date_store() {
-        let f = EventFactory::new().sender(user_id!("@bob:e.uk"));
-        let unsubscribed = event_id!("$unsubscribed");
-        let reply = || vec![f.text_msg("hi").in_thread(unsubscribed, unsubscribed).into_raw_sync()];
-        let rules = || Ruleset::server_default(user_id!("@u:e.uk"));
-
-        // A reply in an unsubscribed thread notifies like any other message
-        // when the client didn't opt in to thread subscriptions,
-        let client = logged_in_base_client_with_threading_support(
-            None,
-            ThreadingSupport::Enabled { with_subscriptions: false },
-        )
-        .await;
-        assert_eq!(sync_thread_replies(&client, true, rules(), reply()).await, [true]);
-
-        // when the sliding sync doesn't keep them up to date,
-        let client = logged_in_base_client_with_threading_support(
-            None,
-            ThreadingSupport::Enabled { with_subscriptions: true },
-        )
-        .await;
-        assert_eq!(sync_thread_replies(&client, false, rules(), reply()).await, [true]);
-
-        // or while they're being caught up.
-        let token = ThreadSubscriptionCatchupToken { from: "from".to_owned(), to: None };
-        client
-            .state_store()
-            .set_kv_data(
-                StateStoreDataKey::ThreadSubscriptionsCatchupTokens,
-                StateStoreDataValue::ThreadSubscriptionsCatchupTokens(vec![token]),
-            )
-            .await
-            .unwrap();
-        assert_eq!(sync_thread_replies(&client, true, rules(), reply()).await, [true]);
-
-        // Once they're caught up, the unsubscribed thread silences the reply.
-        client
-            .state_store()
-            .remove_kv_data(StateStoreDataKey::ThreadSubscriptionsCatchupTokens)
-            .await
-            .unwrap();
-        assert_eq!(sync_thread_replies(&client, true, rules(), reply()).await, [false]);
     }
 
     #[async_test]
@@ -3332,7 +3274,7 @@ mod tests {
     /// `$unsubscribed` one unsubscribed, and returns whether each one notifies.
     async fn sync_thread_replies(
         client: &BaseClient,
-        syncs_thread_subscriptions: bool,
+        with_thread_subscriptions: bool,
         push_rules: Ruleset,
         replies: Vec<Raw<AnySyncTimelineEvent>>,
     ) -> Vec<bool> {
@@ -3372,7 +3314,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
-                syncs_thread_subscriptions,
+                with_thread_subscriptions,
                 &client.state_store_lock().lock().await,
             )
             .await
