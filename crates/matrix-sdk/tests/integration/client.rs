@@ -2198,7 +2198,7 @@ async fn test_sync_thread_subscriptions_need_opt_in_and_an_up_to_date_store() {
 
     // Syncs a reply in a thread the user unsubscribed from, and returns whether
     // it notifies.
-    let sync_reply = async |client: &Client, prev_batch: Option<&str>| {
+    let sync_reply = async |client: &Client, with_extension: bool, prev_batch: Option<&str>| {
         let room = assign!(v5::response::Room::default(), {
             required_state: vec![f.member(client.user_id().unwrap()).into_raw_sync_state()],
             timeline: vec![
@@ -2225,7 +2225,7 @@ async fn test_sync_thread_subscriptions_need_opt_in_and_an_up_to_date_store() {
                     config_builder
                         .with_thread_subscriptions_extension(assign!(
                             v5::request::ThreadSubscriptions::default(),
-                            { enabled: Some(true) }
+                            { enabled: Some(with_extension) }
                         ))
                         .add_list(SlidingSyncList::builder("rooms"))
                 },
@@ -2255,12 +2255,16 @@ async fn test_sync_thread_subscriptions_need_opt_in_and_an_up_to_date_store() {
 
     // With no catch-up token, the store has every subscription, so the
     // unsubscribed thread silences the reply.
-    assert!(sync_reply(&client, None).await.not());
+    assert!(sync_reply(&client, true, None).await.not());
+
+    // A sliding sync without the extension doesn't keep the store up to date,
+    // so the reply follows the room rules.
+    assert!(sync_reply(&client, false, None).await);
 
     // A catch-up token means some subscriptions could be missing, so the reply
     // follows the room rules until it's used up, even in responses without one.
-    assert!(sync_reply(&client, Some("catchup_token")).await);
-    assert!(sync_reply(&client, None).await);
+    assert!(sync_reply(&client, true, Some("catchup_token")).await);
+    assert!(sync_reply(&client, true, None).await);
 
     // A client that didn't opt in to thread subscriptions never checks them.
     let client = server
@@ -2270,7 +2274,7 @@ async fn test_sync_thread_subscriptions_need_opt_in_and_an_up_to_date_store() {
         })
         .build()
         .await;
-    assert!(sync_reply(&client, None).await);
+    assert!(sync_reply(&client, true, None).await);
 }
 
 #[async_test]
