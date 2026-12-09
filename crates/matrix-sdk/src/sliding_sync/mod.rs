@@ -522,7 +522,12 @@ impl SlidingSync {
         let to_device_enabled = self.inner.extensions.to_device.enabled == Some(true);
 
         let restored_fields = if self.inner.share_pos || to_device_enabled {
-            restore_sliding_sync_state(&self.inner.client, &self.inner.storage_key).await?
+            restore_sliding_sync_state(
+                &self.inner.client,
+                &self.inner.storage_key,
+                self.is_thread_subscriptions_enabled(),
+            )
+            .await?
         } else {
             None
         };
@@ -2164,9 +2169,10 @@ mod tests {
 
         assert_eq!(sliding_sync.inner.position.lock().await.pos.as_deref(), Some("0"));
 
-        let restored_fields = restore_sliding_sync_state(&client, &sliding_sync.inner.storage_key)
-            .await?
-            .expect("must have restored fields");
+        let restored_fields =
+            restore_sliding_sync_state(&client, &sliding_sync.inner.storage_key, false)
+                .await?
+                .expect("must have restored fields");
 
         // While it has been saved into the database, it's not necessarily going
         // to be used later!
@@ -2253,9 +2259,10 @@ mod tests {
 
         assert_eq!(sliding_sync.inner.position.lock().await.pos, Some("0".to_owned()));
 
-        let restored_fields = restore_sliding_sync_state(&client, &sliding_sync.inner.storage_key)
-            .await?
-            .expect("must have restored fields");
+        let restored_fields =
+            restore_sliding_sync_state(&client, &sliding_sync.inner.storage_key, false)
+                .await?
+                .expect("must have restored fields");
 
         // While it has been saved into the database, it's not necessarily going
         // to be used later!

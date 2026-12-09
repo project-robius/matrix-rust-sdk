@@ -296,6 +296,8 @@ impl SlidingSyncBuilder {
             lists.insert(list.name().to_owned(), list);
         }
 
+        let extensions = self.extensions.unwrap_or_default();
+
         let (share_pos, pos) = {
             cfg_if! {
                 if #[cfg(feature = "e2e-encryption")] {
@@ -303,7 +305,8 @@ impl SlidingSyncBuilder {
                         // If the sliding sync instance is configured to share
                         // its current sync position, we will restore it from
                         // the cache.
-                        (true, super::cache::restore_sliding_sync_state(&client, &self.storage_key).await?.and_then(|fields| fields.pos))
+                        let thread_subscriptions_enabled = extensions.thread_subscriptions.enabled == Some(true);
+                        (true, super::cache::restore_sliding_sync_state(&client, &self.storage_key, thread_subscriptions_enabled).await?.and_then(|fields| fields.pos))
                     } else {
                         (false, None)
                     }
@@ -331,7 +334,7 @@ impl SlidingSyncBuilder {
             })),
 
             room_subscriptions: StdRwLock::new(self.room_subscriptions),
-            extensions: self.extensions.unwrap_or_default(),
+            extensions,
 
             internal_channel: internal_channel_sender,
 

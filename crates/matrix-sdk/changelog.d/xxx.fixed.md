@@ -9,3 +9,8 @@ The push actions computed by sliding sync now check the user's thread
 subscriptions (MSC4306), when the client enabled thread subscriptions and the
 sliding sync keeps them up to date (MSC4308), once it's done catching up on
 them.
+
+A sliding sync that shares its position (`SlidingSyncBuilder::share_pos`) now
+starts a new connection when the thread subscriptions extension (MSC4308) is on
+but was off for the saved position, since only a new connection gets the
+subscriptions made before the extension was on.
