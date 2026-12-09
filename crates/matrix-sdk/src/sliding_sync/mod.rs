@@ -32,7 +32,7 @@ use std::{
 use async_stream::stream;
 pub use client::{Version, VersionBuilder};
 use futures_core::stream::Stream;
-use matrix_sdk_base::RequestedRequiredStates;
+use matrix_sdk_base::{RequestedRequiredStates, ThreadingSupport};
 #[cfg(feature = "e2e-encryption")]
 use matrix_sdk_common::executor::JoinHandleExt as _;
 use matrix_sdk_common::{executor::spawn, timer};
@@ -353,8 +353,8 @@ impl SlidingSync {
                 // responses, so that notifications can be properly generated
                 // based on the thread subscriptions, for the events in threads
                 // we've subscribed to.
-                if self.is_thread_subscriptions_enabled() {
-                    response_processor
+                let with_thread_subscriptions = if self.is_thread_subscriptions_enabled() {
+                    let is_catching_up = response_processor
                         .handle_thread_subscriptions(
                             position.pos.as_deref(),
                             std::mem::take(
@@ -362,7 +362,17 @@ impl SlidingSync {
                             ),
                         )
                         .await?;
-                }
+
+                    // Thread replies follow the room rules until the store has
+                    // every subscription, so a missing one can't silence them.
+                    !is_catching_up
+                        && matches!(
+                            self.inner.client.base_client().threading_support,
+                            ThreadingSupport::Enabled { with_subscriptions: true }
+                        )
+                } else {
+                    false
+                };
 
                 #[cfg(feature = "e2e-encryption")]
                 if self.is_e2ee_enabled() {
@@ -378,7 +388,7 @@ impl SlidingSync {
                         .handle_room_response(
                             &sliding_sync_response,
                             &requested_required_states,
-                            self.is_thread_subscriptions_enabled(),
+                            with_thread_subscriptions,
                             &state_store_guard,
                         )
                         .await?;

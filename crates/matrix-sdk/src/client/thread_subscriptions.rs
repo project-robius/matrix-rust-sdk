@@ -173,20 +173,22 @@ impl ThreadSubscriptionCatchup {
 
     /// Store the new subscriptions changes, received via the sync response or
     /// from the msc4308 companion endpoint.
+    ///
+    /// Returns whether there are still subscriptions to catch up on.
     #[instrument(skip_all)]
     pub(crate) async fn sync_subscriptions(
         &self,
         subscribed: BTreeMap<OwnedRoomId, BTreeMap<OwnedEventId, ThreadSubscription>>,
         unsubscribed: BTreeMap<OwnedRoomId, BTreeMap<OwnedEventId, ThreadUnsubscription>>,
         token: Option<ThreadSubscriptionCatchupToken>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // Precompute the updates so we don't hold the guard for too long.
         let updates = build_subscription_updates(&subscribed, &unsubscribed);
         let Some(guard) = self.lock().await else {
-            // Client is shutting down.
-            return Ok(());
+            // Client is shutting down, so we can't tell if it's caught up.
+            return Ok(true);
         };
-        self.save_catchup_token(&guard, token).await?;
+        let is_catching_up = self.save_catchup_token(&guard, token).await?;
         if !updates.is_empty() {
             trace!(
                 "saving {} new subscriptions and {} unsubscriptions",
@@ -195,7 +197,7 @@ impl ThreadSubscriptionCatchup {
             );
             guard.client.state_store().upsert_thread_subscriptions(updates).await?;
         }
-        Ok(())
+        Ok(is_catching_up)
     }
 
     /// Internal helper to lock writes to the thread subscriptions catchup
@@ -210,12 +212,13 @@ impl ThreadSubscriptionCatchup {
         })
     }
 
-    /// Save a new catchup token (or absence thereof) in the state store.
+    /// Save a new catchup token (or absence thereof) in the state store, and
+    /// return whether any catchup token is left.
     async fn save_catchup_token(
         &self,
         guard: &GuardedStoreAccess,
         token: Option<ThreadSubscriptionCatchupToken>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // Note: saving an empty tokens list will mark the thread subscriptions
         // list as not outdated.
         let mut tokens = guard.load_catchup_tokens().await?.unwrap_or_default();
@@ -230,7 +233,7 @@ impl ThreadSubscriptionCatchup {
                 trace!(?token, "Saving catchup token");
                 tokens.push(token);
 
-                guard.save_catchup_tokens(tokens).await?;
+                guard.save_catchup_tokens(tokens.clone()).await?;
 
                 // Wake up the catchup task, in case it's waiting.
                 self.ping.notify_one();
@@ -239,7 +242,7 @@ impl ThreadSubscriptionCatchup {
             trace!("No catchup token to save");
         }
 
-        Ok(())
+        Ok(!tokens.is_empty())
     }
 
     /// The background task listening to new catchup tokens, and using them to
@@ -421,6 +424,7 @@ mod tests {
         // At first there are no catchup tokens, and we are outdated.
         let guard = tsc.lock().await.unwrap();
         assert!(guard.load_catchup_tokens().await.unwrap().is_none());
+        assert!(tsc.save_catchup_token(&guard, None).await.unwrap().not());
         assert!(tsc.is_outdated());
 
         // When I save a token,
@@ -440,6 +444,7 @@ mod tests {
 
         // It is gone,
         assert!(guard.load_catchup_tokens().await.unwrap().is_none());
+        assert!(tsc.save_catchup_token(&guard, None).await.unwrap().not());
 
         // And we are not outdated anymore!
         assert!(tsc.is_outdated().not());
@@ -456,8 +461,8 @@ mod tests {
             ThreadSubscriptionCatchupToken { from: "from".to_owned(), to: Some("to".to_owned()) };
 
         // When the same catchup token is saved twice,
-        tsc.save_catchup_token(&guard, Some(token.clone())).await.unwrap();
-        tsc.save_catchup_token(&guard, Some(token.clone())).await.unwrap();
+        assert!(tsc.save_catchup_token(&guard, Some(token.clone())).await.unwrap());
+        assert!(tsc.save_catchup_token(&guard, Some(token.clone())).await.unwrap());
 
         // Then it must only appear once in the stored list.
         let tokens = guard.load_catchup_tokens().await.unwrap();
