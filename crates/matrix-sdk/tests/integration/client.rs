@@ -43,6 +43,7 @@ use ruma::{
         tag::TagName,
     },
     owned_event_id, owned_mxc_uri,
+    push::Action,
     room::JoinRule,
     room_id,
     serde::Raw,
@@ -2088,6 +2089,90 @@ async fn test_sync_thread_subscriptions_with_catchup() {
     // room_get_thread_subscription endpoint for thread3.)
     let sub3 = room1.load_or_fetch_thread_subscription(&thread3).await.unwrap();
     assert_eq!(sub3, Some(matrix_sdk::room::ThreadSubscription { automatic: false }));
+}
+
+#[async_test]
+async fn test_sync_thread_subscriptions_need_opt_in_and_an_up_to_date_store() {
+    let server = MatrixMockServer::new().await;
+    let f = EventFactory::new();
+    let room_id = room_id!("!room:example.com");
+    let thread_root = event_id!("$root:example.com");
+
+    // Syncs a reply in a thread the user unsubscribed from, and returns whether
+    // it notifies.
+    let sync_reply = async |client: &Client, prev_batch: Option<&str>| {
+        let room = assign!(v5::response::Room::default(), {
+            required_state: vec![f.member(client.user_id().unwrap()).into_raw_sync_state()],
+            timeline: vec![
+                f.text_msg("hi")
+                    .sender(user_id!("@bob:example.com"))
+                    .in_thread(thread_root, thread_root)
+                    .into_raw_sync(),
+            ],
+        });
+        let thread_subscriptions = assign!(v5::response::ThreadSubscriptions::default(), {
+            unsubscribed: BTreeMap::from([(
+                room_id.to_owned(),
+                BTreeMap::from([(thread_root.to_owned(), ThreadUnsubscription::new(uint!(7)))]),
+            )]),
+            prev_batch: prev_batch.map(ToOwned::to_owned),
+        });
+
+        let mut room_updates = client.subscribe_to_all_room_updates();
+        server
+            .mock_sliding_sync()
+            .ok_and_run(
+                client,
+                |config_builder| {
+                    config_builder
+                        .with_thread_subscriptions_extension(assign!(
+                            v5::request::ThreadSubscriptions::default(),
+                            { enabled: Some(true) }
+                        ))
+                        .add_list(SlidingSyncList::builder("rooms"))
+                },
+                assign!(v5::Response::new("pos".to_owned()), {
+                    rooms: BTreeMap::from([(room_id.to_owned(), room)]),
+                    extensions: assign!(v5::response::Extensions::default(), {
+                        thread_subscriptions,
+                    }),
+                }),
+            )
+            .await;
+
+        let room_updates = room_updates.recv().now_or_never().unwrap().unwrap();
+        let reply = &room_updates.joined[room_id].timeline.events[0];
+        reply.push_actions().unwrap().iter().any(Action::should_notify)
+    };
+
+    // The server doesn't advertise thread subscriptions, so no catch-up task
+    // runs and the tokens synced here stay put.
+    let client = server
+        .client_builder()
+        .on_builder(|builder| {
+            builder.with_threading_support(ThreadingSupport::Enabled { with_subscriptions: true })
+        })
+        .build()
+        .await;
+
+    // With no catch-up token, the store has every subscription, so the
+    // unsubscribed thread silences the reply.
+    assert!(sync_reply(&client, None).await.not());
+
+    // A catch-up token means some subscriptions could be missing, so the reply
+    // follows the room rules until it's used up, even in responses without one.
+    assert!(sync_reply(&client, Some("catchup_token")).await);
+    assert!(sync_reply(&client, None).await);
+
+    // A client that didn't opt in to thread subscriptions never checks them.
+    let client = server
+        .client_builder()
+        .on_builder(|builder| {
+            builder.with_threading_support(ThreadingSupport::Enabled { with_subscriptions: false })
+        })
+        .build()
+        .await;
+    assert!(sync_reply(&client, None).await);
 }
 
 #[async_test]
