@@ -63,7 +63,10 @@ pub(super) async fn store_sliding_sync_state(
         // needs to go in the crypto process store at the moment, but should be
         // fixed later on.
         if let Some(olm_machine) = &*sliding_sync.inner.client.olm_machine().await {
-            let pos_blob = serde_json::to_vec(&FrozenSlidingSyncPos { pos: position.pos.clone() })?;
+            let pos_blob = serde_json::to_vec(&FrozenSlidingSyncPos {
+                pos: position.pos.clone(),
+                thread_subscriptions_enabled: sliding_sync.is_thread_subscriptions_enabled(),
+            })?;
             olm_machine.store().set_custom_value(&instance_storage_key, pos_blob).await?;
         }
     }
@@ -157,6 +160,10 @@ pub(super) struct RestoredFields {
 struct FrozenSlidingSyncPos {
     #[serde(skip_serializing_if = "Option::is_none")]
     pos: Option<String>,
+
+    /// Whether the thread subscriptions extension was on when `pos` was saved.
+    #[serde(default)]
+    thread_subscriptions_enabled: bool,
 }
 
 /// Restore the `SlidingSync`'s state from what is stored in the storage.
@@ -166,6 +173,7 @@ struct FrozenSlidingSyncPos {
 pub(super) async fn restore_sliding_sync_state(
     _client: &Client,
     _storage_key: &str,
+    _thread_subscriptions_enabled: bool,
 ) -> Result<Option<RestoredFields>> {
     #[cfg(not(feature = "e2e-encryption"))]
     return Ok(Some(Default::default()));
@@ -191,7 +199,12 @@ pub(super) async fn restore_sliding_sync_state(
                 && let Ok(frozen_pos) = serde_json::from_slice::<FrozenSlidingSyncPos>(&blob)
             {
                 trace!("Successfully read the `Sliding Sync` pos from the crypto store cache");
-                restored_fields.pos = frozen_pos.pos;
+
+                // Only a new connection sends the thread subscriptions made
+                // before the extension was on, so we drop a `pos` without it.
+                if !_thread_subscriptions_enabled || frozen_pos.thread_subscriptions_enabled {
+                    restored_fields.pos = frozen_pos.pos;
+                }
             }
         }
 
@@ -204,13 +217,15 @@ mod tests {
     use std::sync::{Arc, RwLock};
 
     use matrix_sdk_test::async_test;
-
     #[cfg(feature = "e2e-encryption")]
-    use super::format_storage_key_for_sliding_sync;
+    use ruma::assign;
+
     use super::{
         super::SlidingSyncList, format_storage_key_for_sliding_sync_list,
         format_storage_key_prefix, restore_sliding_sync_state, store_sliding_sync_state,
     };
+    #[cfg(feature = "e2e-encryption")]
+    use super::{super::http, format_storage_key_for_sliding_sync};
     use crate::{Result, test_utils::logged_in_client};
 
     #[allow(clippy::await_holding_lock)]
@@ -367,12 +382,38 @@ mod tests {
         // Ok, forget about the sliding sync, let's recreate one from scratch.
         drop(sliding_sync);
 
-        let restored_fields = restore_sliding_sync_state(&client, &storage_key_prefix)
+        let restored_fields = restore_sliding_sync_state(&client, &storage_key_prefix, false)
             .await?
             .expect("must have restored sliding sync fields");
 
         // After restoring, to-device token could be read.
         assert_eq!(restored_fields.pos.unwrap(), pos);
+
+        // A sliding sync with the thread subscriptions extension can't go on
+        // with a `pos` saved without it,
+        let restored_fields = restore_sliding_sync_state(&client, &storage_key_prefix, true)
+            .await?
+            .expect("must have restored sliding sync fields");
+        assert!(restored_fields.pos.is_none());
+
+        // but it can with its own.
+        let sliding_sync = client
+            .sliding_sync(sync_id)?
+            .with_thread_subscriptions_extension(assign!(
+                http::request::ThreadSubscriptions::default(),
+                { enabled: true }
+            ))
+            .build()
+            .await?;
+        {
+            let mut position_guard = sliding_sync.inner.position.lock().await;
+            position_guard.pos = Some(pos.clone());
+            store_sliding_sync_state(&sliding_sync, &position_guard).await?;
+        }
+        let restored_fields = restore_sliding_sync_state(&client, &storage_key_prefix, true)
+            .await?
+            .expect("must have restored sliding sync fields");
+        assert_eq!(restored_fields.pos, Some(pos));
 
         // Test the "migration" path: assume a missing to-device token in crypto
         // store, but present in a former state store.

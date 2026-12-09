@@ -290,6 +290,8 @@ impl SlidingSyncBuilder {
             lists.insert(list.name().to_owned(), list);
         }
 
+        let extensions = self.extensions.unwrap_or_default();
+
         let (share_pos, pos) = {
             cfg_select! {
                 feature = "e2e-encryption" => {
@@ -297,11 +299,16 @@ impl SlidingSyncBuilder {
                         // If the sliding sync instance is configured to share
                         // its current sync position, we will restore it from
                         // the cache.
+                        let thread_subscriptions_enabled = extensions.thread_subscriptions.enabled;
                         (
                             true,
-                            super::cache::restore_sliding_sync_state(&client, &self.storage_key)
-                                .await?
-                                .and_then(|fields| fields.pos),
+                            super::cache::restore_sliding_sync_state(
+                                &client,
+                                &self.storage_key,
+                                thread_subscriptions_enabled,
+                            )
+                            .await?
+                            .and_then(|fields| fields.pos),
                         )
                     } else {
                         (false, None)
@@ -325,7 +332,7 @@ impl SlidingSyncBuilder {
             position: Arc::new(AsyncMutex::new(SlidingSyncPositionMarkers { pos })),
 
             room_subscriptions: StdRwLock::new(self.room_subscriptions),
-            extensions: self.extensions.unwrap_or_default(),
+            extensions,
 
             internal_channel: internal_channel_sender,
 
