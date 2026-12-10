@@ -21,14 +21,14 @@ use std::{
 pub use matrix_sdk_base::latest_event::{LatestEventValue, LocalLatestEventValue};
 use matrix_sdk_base::{
     check_validity_of_replacement_events, deserialized_responses::TimelineEvent,
-    store::SerializableEventContent,
+    serde_helpers::extract_relation, store::SerializableEventContent,
 };
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedTransactionId, TransactionId, UserId,
     events::{
         AnyMessageLikeEventContent, AnySyncStateEvent, AnySyncTimelineEvent, SyncStateEvent,
         poll::unstable_start::UnstablePollStartEventContent,
-        relation::Replacement,
+        relation::{RelationType, Replacement},
         room::{
             member::MembershipChange,
             message::{MessageType, Relation, RoomMessageEventContent},
@@ -83,7 +83,7 @@ impl Builder {
                         current_value_must_be_erased: erased,
                         edited_event_id,
                     }) => {
-                        current_value_must_be_erased = erased;
+                        current_value_must_be_erased |= erased;
 
                         if let Some(edited_event_id) = edited_event_id {
                             // This is an edit. Store it if we haven't seen an
@@ -134,8 +134,9 @@ impl Builder {
         {
             Some(LatestEventValue::Remote(event))
         } else {
-            // When the room has been emptied, we must erase any previous value.
-            if room_has_been_emptied {
+            // When the room has been emptied, or the current event has been
+            // redacted, we must erase any previous value.
+            if room_has_been_emptied || is_redacted(&current_event, room_event_cache).await {
                 current_value_must_be_erased = true;
             }
 
@@ -460,6 +461,28 @@ impl Builder {
     }
 }
 
+/// Check whether the event of the given [`LatestEventValue`] has been redacted,
+/// or if it's an edit, whether the event it edits has been redacted.
+async fn is_redacted(value: &LatestEventValue, room_event_cache: &RoomEventCache) -> bool {
+    let mut event_ids: Vec<_> = value.event_id().into_iter().collect();
+
+    if let LatestEventValue::Remote(event) = value
+        && let Some((RelationType::Replacement, edited_event_id)) = extract_relation(event.raw())
+    {
+        event_ids.push(edited_event_id);
+    }
+
+    for event_id in event_ids {
+        if let Ok(Some(event)) = room_event_cache.find_event(&event_id).await
+            && event.raw().deserialize().is_ok_and(|event| event.is_redacted())
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// A buffer of the current [`LatestEventValue`] computed for local events seen
 /// by the send queue. It is used by
 /// [`LatestEvent::buffer_of_values_for_local_events`].
@@ -771,7 +794,7 @@ fn filter_any_message_like_event_content(
             //
             // However, this redaction targets the current `LatestEventValue`!
             // It means the current value must be erased.
-            if redacts.as_ref() == current_value_event_id {
+            if redacts.is_some() && redacts.as_ref() == current_value_event_id {
                 filter_continue_with_erasing()
             } else {
                 filter_continue()
