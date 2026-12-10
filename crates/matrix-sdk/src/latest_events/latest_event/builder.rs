@@ -27,6 +27,7 @@ use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedTransactionId, TransactionId, UserId,
     events::{
         AnyMessageLikeEventContent, AnySyncStateEvent, AnySyncTimelineEvent, SyncStateEvent,
+        poll::unstable_start::UnstablePollStartEventContent,
         relation::Replacement,
         room::{
             member::MembershipChange,
@@ -763,6 +764,15 @@ fn filter_any_message_like_event_content(
 
                 _ => filter_break(),
             }
+        }
+
+        // `org.matrix.msc3381.poll.start` that edits another one
+        AnyMessageLikeEventContent::UnstablePollStart(
+            UnstablePollStartEventContent::Replacement(edit),
+        ) => {
+            // Like edits of messages, edits of polls are suitable if and only
+            // if the targeted event is also suitable.
+            filter_continue_with_edit(edit.relates_to.event_id)
         }
 
         // `org.matrix.msc3381.poll.start` `m.call.invite` `m.rtc.notification`
