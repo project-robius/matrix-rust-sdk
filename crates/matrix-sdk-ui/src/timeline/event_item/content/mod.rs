@@ -238,6 +238,24 @@ impl TimelineItemContent {
                     _ => None,
                 }
             }
+            [
+                TimelineAction::HandleAggregation {
+                    kind:
+                        HandleAggregationKind::PollEdit { replacement: Replacement { new_content, .. } },
+                    ..
+                },
+            ] => {
+                // Map the edit to a regular poll.
+                Some(TimelineItemContent::MsgLike(MsgLikeContent {
+                    kind: MsgLikeKind::Poll(PollState::new(
+                        new_content.poll_start.clone(),
+                        new_content.text.clone(),
+                    )),
+                    thread_root: None,
+                    in_reply_to: None,
+                    thread_summary: None,
+                }))
+            }
             [] => {
                 warn!("No action for event content processing");
                 None
