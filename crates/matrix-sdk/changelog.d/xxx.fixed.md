@@ -19,3 +19,7 @@ When the event cache already has an event the send queue just sent, e.g. from a
 sync that came before the send finished, or for a resend the homeserver answered
 with the original event, the send queue no longer replaces it with its own copy,
 which moved it to the end of the room's timeline with the time of the send.
+
+Cloudflare's 521, 522, 523 and 524 errors, which say the homeserver behind it is
+down, unreachable or timed out, are retried again like a 502 or 504, instead of
+failing the request and making the send queue wedge the event being sent.

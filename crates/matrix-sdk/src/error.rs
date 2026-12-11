@@ -14,7 +14,7 @@
 
 //! Error conditions.
 
-use std::{io::Error as IoError, sync::Arc, time::Duration};
+use std::{io::Error as IoError, ops::RangeInclusive, sync::Arc, time::Duration};
 
 use as_variant::as_variant;
 use http::StatusCode;
@@ -191,8 +191,9 @@ impl From<FromHttpResponseError<RumaApiError>> for HttpError {
     }
 }
 
-/// The HTTP status code that some reverse proxies return for server errors.
-const STATUS_CODE_PROXY_UNKNOWN_SERVER_ERROR: u16 = 520;
+/// The HTTP status codes that reverse proxies like Cloudflare return when the
+/// server behind them failed, is down or unreachable, or timed out.
+const STATUS_CODES_PROXY_SERVER_ERRORS: RangeInclusive<u16> = 520..=524;
 
 /// How should we behave with respect to retry behavior after an [`HttpError`]
 /// happened?
@@ -264,8 +265,8 @@ impl RetryKind {
     fn from_status_code(status_code: StatusCode) -> Option<Self> {
         // The list of status code below should be considered retryable, since
         // they reference an issue that should fix itself with time. Any
-        // other status codes besides 520 (unknown server error emitted by
-        // reverse proxies) should be considered permanent.
+        // other status codes besides 520 to 524 (errors from reverse proxies
+        // about the server behind them) should be considered permanent.
         match status_code {
             // The timeout should probably have been processed somewhere else as a different error
             // type, but we can add it for completeness
@@ -277,9 +278,9 @@ impl RetryKind {
             | StatusCode::GATEWAY_TIMEOUT
             | StatusCode::INSUFFICIENT_STORAGE => Some(RetryKind::Transient { retry_after: None }),
             _ => {
-                // Special case: unknown server error from a reverse proxy, the
-                // server might recover
-                if status_code.as_u16() == STATUS_CODE_PROXY_UNKNOWN_SERVER_ERROR {
+                // Special case: a reverse proxy saying the server behind it
+                // failed, is down or timed out, so the server might recover
+                if STATUS_CODES_PROXY_SERVER_ERRORS.contains(&status_code.as_u16()) {
                     Some(RetryKind::Transient { retry_after: None })
                 } else if status_code.is_client_error() || status_code.is_server_error() {
                     Some(RetryKind::Permanent)
@@ -822,8 +823,7 @@ mod tests {
     };
 
     use super::{
-        HttpError, RefreshTokenError, RetryKind, RumaApiError,
-        STATUS_CODE_PROXY_UNKNOWN_SERVER_ERROR,
+        HttpError, RefreshTokenError, RetryKind, RumaApiError, STATUS_CODES_PROXY_SERVER_ERRORS,
     };
     use crate::error::FromHttpResponseError;
 
@@ -918,7 +918,7 @@ mod tests {
 
     #[test]
     fn test_retry_kind_of_http_status_codes() {
-        let retry_status_code = [
+        let retry_status_code: Vec<StatusCode> = [
             StatusCode::REQUEST_TIMEOUT,
             StatusCode::TOO_MANY_REQUESTS,
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -926,8 +926,10 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE,
             StatusCode::GATEWAY_TIMEOUT,
             StatusCode::INSUFFICIENT_STORAGE,
-            StatusCode::from_u16(STATUS_CODE_PROXY_UNKNOWN_SERVER_ERROR).unwrap(),
-        ];
+        ]
+        .into_iter()
+        .chain(STATUS_CODES_PROXY_SERVER_ERRORS.map(|code| StatusCode::from_u16(code).unwrap()))
+        .collect();
 
         // Check retryable status codes
         for code in retry_status_code.iter() {
