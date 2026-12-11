@@ -23,3 +23,7 @@ which moved it to the end of the room's timeline with the time of the send.
 Cloudflare's 521, 522, 523 and 524 errors, which say the homeserver behind it is
 down, unreachable or timed out, are retried again like a 502 or 504, instead of
 failing the request and making the send queue wedge the event being sent.
+
+A profile update the user sent, i.e. a member event that only changes their
+display name or avatar, no longer counts as an implicit read receipt, since it
+goes out to every room they're in at once and marked all of them as read.

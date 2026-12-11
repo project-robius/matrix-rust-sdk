@@ -45,7 +45,7 @@ pub mod event_focused;
 pub mod event_linked_chunk;
 pub mod pagination;
 pub mod pinned_events;
-mod read_receipts;
+pub mod read_receipts;
 pub mod room;
 pub mod subscriber;
 pub mod thread;

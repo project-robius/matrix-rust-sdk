@@ -72,7 +72,7 @@
 //! rules:
 //!
 //! - an event we sent counts as a read receipt (it's called the implicit read
-//!   receipt in the spec),
+//!   receipt in the spec), unless it's a profile update,
 //! - an event which is referenced in the read receipt event content (either a
 //!   private or a public read receipt, of type unthreaded or main, to keep
 //!   maximal compatibility with thread-unaware clients),
@@ -116,11 +116,13 @@ use matrix_sdk_common::{
 use ruma::{
     EventId, OwnedEventId, OwnedUserId, RoomId, UserId,
     events::{
-        AnySyncTimelineEvent, MessageLikeEventType,
+        AnySyncStateEvent, AnySyncTimelineEvent, MessageLikeEventType, StateEventType,
+        SyncStateEvent,
         receipt::{
             Receipt, ReceiptEventContent, ReceiptThread, ReceiptType, Receipts, UserReceipts,
         },
         relation::RelationType,
+        room::member::MembershipChange,
     },
     serde::Raw,
 };
@@ -509,7 +511,7 @@ where
             }
             // Try to find an implicit read receipt (i.e. an event sent by the
             // current user).
-            else if event.sender().as_deref() == Some(user_id) {
+            else if is_implicit_read_receipt(event, user_id) {
                 trace!(implicit = %event_id, "found an implicit receipt; stopping search");
                 receipt = Some(event_id.to_owned());
             }
@@ -718,6 +720,32 @@ fn marks_as_unread(event: &Raw<AnySyncTimelineEvent>, user_id: &UserId) -> bool 
     }
 
     true
+}
+
+/// Whether this is an implicit read receipt from `user_id`, i.e. any event they
+/// sent except a profile update, since those go out to every room at once.
+pub fn is_implicit_read_receipt(event: &TimelineEvent, user_id: &UserId) -> bool {
+    if event.sender().as_deref() != Some(user_id) {
+        return false;
+    }
+
+    if event.raw().get_field::<StateEventType>("type").ok().flatten()
+        != Some(StateEventType::RoomMember)
+    {
+        return true;
+    }
+
+    let Ok(AnySyncTimelineEvent::State(AnySyncStateEvent::RoomMember(SyncStateEvent::Original(
+        member,
+    )))) = event.raw().deserialize()
+    else {
+        return true;
+    };
+
+    !matches!(
+        member.membership_change(),
+        MembershipChange::ProfileChanged { .. } | MembershipChange::None
+    )
 }
 
 /// Has the event been redacted?
