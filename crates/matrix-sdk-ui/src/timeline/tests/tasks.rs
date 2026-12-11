@@ -23,8 +23,10 @@ use ruma::{room_id, user_id};
 use tokio::time::timeout;
 
 use crate::timeline::{
-    TimelineController, TimelineFocus, controller::TimelineSettings,
-    subscriber::TimelineSubscriber, tasks::room_event_cache_updates_task,
+    TimelineController, TimelineFocus,
+    controller::TimelineSettings,
+    subscriber::TimelineSubscriber,
+    tasks::{CacheUpdateBarrier, room_event_cache_updates_task},
 };
 
 async fn event_count(controller: &TimelineController) -> usize {
@@ -107,11 +109,13 @@ async fn test_lagged_room_cache_subscriber_does_not_replay_updates() {
     // Subscribe before spawning the task so no timeline update can be missed.
     let (_, mut subscriber) = controller.subscribe().await;
 
+    let (_barrier, barrier_receiver) = CacheUpdateBarrier::new();
     let task = matrix_sdk_common::executor::spawn(room_event_cache_updates_task(
         room_event_cache,
         controller.clone(),
         lagged_subscriber,
         focus,
+        barrier_receiver,
     ));
 
     // The lagged task must reload all cached events, without duplicating any.

@@ -1892,7 +1892,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
     }
 
     async fn test_clear_all_events_forgets_thread_reply_counts(&self) {
-        let room_ids = [room_id!("!r0"), room_id!("!r1")];
+        let room_ids: [&ruma::RoomId; 2] = [TestRoom::Default.into(), TestRoom::Other.into()];
         let thread_id = event_id!("$t0");
 
         let mut counted = ThreadInfo {

@@ -3143,10 +3143,9 @@ async fn test_send_queue_does_not_insert_event_in_the_event_cache_if_it_has_it()
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let event_cache = client.event_cache();
-    event_cache.subscribe().unwrap();
+    let event_cache = client.event_cache().unwrap();
 
-    let room_id = room_id!("!omelette:fromage.fr");
+    let room_id = TestRoom::Default;
     let f = EventFactory::new().room(room_id);
 
     // The sync already brought the event the homeserver will answer the send
@@ -3161,7 +3160,7 @@ async fn test_send_queue_does_not_insert_event_in_the_event_cache_if_it_has_it()
                         .event_id(event_id!("$1")),
                 )
                 .add_timeline_event(
-                    f.text_msg("hello").sender(user_id!("@a:b.c")).event_id(event_id!("$2")),
+                    f.text_msg("hello").sender(User::Alice).event_id(event_id!("$2")),
                 ),
         )
         .await;
@@ -3169,7 +3168,7 @@ async fn test_send_queue_does_not_insert_event_in_the_event_cache_if_it_has_it()
     // Give time to the Event Cache to handle the sync.
     sleep(Duration::from_secs(1)).await;
 
-    let (room_event_cache, _drop_handles) = room.event_cache().await.unwrap();
+    let (room_event_cache, _drop_handles) = event_cache.room(room.room_id()).await.unwrap();
     let (events, room_stream) = room_event_cache.subscribe().await.unwrap();
 
     assert_eq!(events.len(), 2);

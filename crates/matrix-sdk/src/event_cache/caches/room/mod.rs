@@ -1016,10 +1016,10 @@ mod timed_tests {
 
     #[async_test]
     async fn test_write_to_storage_keeps_thread_summary() {
-        let room_id = room_id!("!galette:saucisse.bzh");
+        let room_id = TestRoom::Default;
         let thread_root_id = event_id!("$thread_root");
         let latest_event_id = event_id!("$latest_event");
-        let f = EventFactory::new().room(room_id).sender(user_id!("@ben:saucisse.bzh"));
+        let f = EventFactory::new().room(room_id).sender(User::Default);
 
         let event_cache_store = Arc::new(MemoryStore::new());
 
@@ -1033,18 +1033,16 @@ mod timed_tests {
             .build()
             .await;
 
-        let event_cache = client.event_cache();
-        event_cache.subscribe().unwrap();
+        let event_cache = client.event_cache().unwrap();
 
-        client.base_client().get_or_create_room(room_id, RoomState::Joined);
-        let room = client.get_room(room_id).unwrap();
-        let (room_event_cache, _drop_handles) = room.event_cache().await.unwrap();
+        client.base_client().get_or_create_room(room_id.into(), RoomState::Joined);
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id.into()).await.unwrap();
 
         // Propagate an update for a thread root that also has a bundled edit.
         let ev = f
             .text_msg("thread root")
             .event_id(thread_root_id)
-            .with_bundled_edit(f.text_msg("Hello, Kind Sir").sender(*ALICE))
+            .with_bundled_edit(f.text_msg("Hello, Kind Sir").sender(User::Alice))
             .with_bundled_thread_summary(
                 f.text_msg("latest reply")
                     .in_thread(thread_root_id, thread_root_id)
@@ -1071,7 +1069,7 @@ mod timed_tests {
         // The stored thread root keeps its thread summary, but not the edit,
         // nor the content of its latest event.
         let linked_chunk = from_all_chunks::<3, _, _>(
-            event_cache_store.load_all_chunks(LinkedChunkId::Room(room_id)).await.unwrap(),
+            event_cache_store.load_all_chunks(LinkedChunkId::Room(room_id.into())).await.unwrap(),
         )
         .unwrap()
         .unwrap();
@@ -1093,7 +1091,7 @@ mod timed_tests {
 
         // The latest event is saved on its own.
         let latest_event =
-            event_cache_store.find_event(room_id, latest_event_id).await.unwrap().unwrap();
+            event_cache_store.find_event(room_id.into(), latest_event_id).await.unwrap().unwrap();
         assert_let!(
             AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(msg)) =
                 latest_event.raw().deserialize().unwrap()
@@ -1118,7 +1116,7 @@ mod timed_tests {
             .unwrap();
 
         let stored_root =
-            event_cache_store.find_event(room_id, thread_root_id).await.unwrap().unwrap();
+            event_cache_store.find_event(room_id.into(), thread_root_id).await.unwrap().unwrap();
         assert!(stored_root.raw().deserialize().unwrap().is_redacted());
         let summary = stored_root.thread_summary().unwrap();
         assert_eq!(summary.num_replies, 42);
@@ -1127,10 +1125,10 @@ mod timed_tests {
 
     #[async_test]
     async fn test_bundled_copy_does_not_overwrite_a_stored_event() {
-        let room_id = room_id!("!galette:saucisse.bzh");
+        let room_id = TestRoom::Default;
         let thread_root_id = event_id!("$thread_root");
         let reply_id = event_id!("$reply");
-        let f = EventFactory::new().room(room_id).sender(user_id!("@ben:saucisse.bzh"));
+        let f = EventFactory::new().room(room_id).sender(User::Default);
 
         let event_cache_store = Arc::new(MemoryStore::new());
 
@@ -1144,12 +1142,10 @@ mod timed_tests {
             .build()
             .await;
 
-        let event_cache = client.event_cache();
-        event_cache.subscribe().unwrap();
+        let event_cache = client.event_cache().unwrap();
 
-        client.base_client().get_or_create_room(room_id, RoomState::Joined);
-        let room = client.get_room(room_id).unwrap();
-        let (room_event_cache, _drop_handles) = room.event_cache().await.unwrap();
+        client.base_client().get_or_create_room(room_id.into(), RoomState::Joined);
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id.into()).await.unwrap();
 
         // A thread reply gets stored, then redacted.
         let reply =
@@ -1188,16 +1184,17 @@ mod timed_tests {
             .await
             .unwrap();
 
-        let stored_reply = event_cache_store.find_event(room_id, reply_id).await.unwrap().unwrap();
+        let stored_reply =
+            event_cache_store.find_event(room_id.into(), reply_id).await.unwrap().unwrap();
         assert!(stored_reply.raw().deserialize().unwrap().is_redacted());
     }
 
     #[async_test]
     async fn test_bundled_copy_does_not_overwrite_a_redacted_utd() {
-        let room_id = room_id!("!galette:saucisse.bzh");
+        let room_id = TestRoom::Default;
         let thread_root_id = event_id!("$thread_root");
         let reply_id = event_id!("$reply");
-        let f = EventFactory::new().room(room_id).sender(user_id!("@ben:saucisse.bzh"));
+        let f = EventFactory::new().room(room_id).sender(User::Default);
 
         // A thread reply got redacted while it still couldn't be decrypted.
         let event_cache_store = Arc::new(MemoryStore::new());
@@ -1205,14 +1202,14 @@ mod timed_tests {
             json!({
                 "type": "m.room.encrypted",
                 "event_id": reply_id,
-                "sender": "@ben:saucisse.bzh",
+                "sender": User::Default,
                 "origin_server_ts": 1,
                 "content": {},
                 "unsigned": {
                     "redacted_because": {
                         "type": "m.room.redaction",
                         "event_id": "$redaction",
-                        "sender": "@ben:saucisse.bzh",
+                        "sender": User::Default,
                         "origin_server_ts": 2,
                         "redacts": reply_id,
                         "content": { "redacts": reply_id },
@@ -1225,7 +1222,7 @@ mod timed_tests {
         let utd_info =
             UnableToDecryptInfo { session_id: None, reason: UnableToDecryptReason::Unknown };
         event_cache_store
-            .save_event(room_id, TimelineEvent::from_utd(redacted_reply, utd_info))
+            .save_event(room_id.into(), TimelineEvent::from_utd(redacted_reply, utd_info))
             .await
             .unwrap();
 
@@ -1239,12 +1236,10 @@ mod timed_tests {
             .build()
             .await;
 
-        let event_cache = client.event_cache();
-        event_cache.subscribe().unwrap();
+        let event_cache = client.event_cache().unwrap();
 
-        client.base_client().get_or_create_room(room_id, RoomState::Joined);
-        let room = client.get_room(room_id).unwrap();
-        let (room_event_cache, _drop_handles) = room.event_cache().await.unwrap();
+        client.base_client().get_or_create_room(room_id.into(), RoomState::Joined);
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id.into()).await.unwrap();
 
         // Then its root shows up, bundling a readable copy of the reply.
         let reply =
@@ -1266,7 +1261,8 @@ mod timed_tests {
             .await
             .unwrap();
 
-        let stored_reply = event_cache_store.find_event(room_id, reply_id).await.unwrap().unwrap();
+        let stored_reply =
+            event_cache_store.find_event(room_id.into(), reply_id).await.unwrap().unwrap();
         assert!(stored_reply.raw().deserialize().unwrap().is_redacted());
     }
 

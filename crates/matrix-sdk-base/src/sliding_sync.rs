@@ -1244,6 +1244,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1276,6 +1277,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1310,6 +1312,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1339,6 +1342,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1384,6 +1388,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await
@@ -1411,6 +1416,7 @@ mod tests {
             .process_sliding_sync(
                 &response,
                 &RequestedRequiredStates::default(),
+                false,
                 &client.state_store_lock().lock().await,
             )
             .await

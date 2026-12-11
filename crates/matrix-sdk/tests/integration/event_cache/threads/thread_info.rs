@@ -26,7 +26,7 @@ use matrix_sdk_base::event_cache::{
     thread::ThreadInfo,
 };
 use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
-use matrix_sdk_test::{ALICE, JoinedRoomBuilder, async_test, event_factory::EventFactory};
+use matrix_sdk_test::{JoinedRoomBuilder, User, async_test, event_factory::EventFactory};
 use ruma::{
     EventId, event_id,
     events::{
@@ -45,14 +45,13 @@ async fn test_thread_info_is_not_counted_before_a_reply_shows_up() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let event_cache = client.event_cache();
-    event_cache.subscribe().unwrap();
+    let event_cache = client.event_cache().unwrap();
 
     let room_id = room_id!("!r");
     let thread_id = event_id!("$t");
     let bundled_reply_id = event_id!("$bundled_reply");
     let reply_id = event_id!("$reply");
-    let f = EventFactory::new().room(room_id).sender(*ALICE);
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     server.sync_joined_room(&client, room_id).await;
     let (thread, _drop_handles) = event_cache.thread(room_id, thread_id).await.unwrap();
@@ -109,12 +108,11 @@ async fn test_thread_root_is_never_its_own_latest_reply() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let event_cache = client.event_cache();
-    event_cache.subscribe().unwrap();
+    let event_cache = client.event_cache().unwrap();
 
     let room_id = room_id!("!r");
     let thread_id = event_id!("$t");
-    let f = EventFactory::new().room(room_id).sender(*ALICE);
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     server.sync_joined_room(&client, room_id).await;
     let (thread, _drop_handles) = event_cache.thread(room_id, thread_id).await.unwrap();
@@ -166,13 +164,12 @@ async fn test_redacted_thread_root_keeps_its_summary() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let event_cache = client.event_cache();
-    event_cache.subscribe().unwrap();
+    let event_cache = client.event_cache().unwrap();
 
     let room_id = room_id!("!r");
     let thread_id = event_id!("$t");
     let latest_reply_id = event_id!("$latest_reply");
-    let f = EventFactory::new().room(room_id).sender(*ALICE);
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     server.sync_joined_room(&client, room_id).await;
     let (thread, _drop_handles) = event_cache.thread(room_id, thread_id).await.unwrap();
@@ -225,11 +222,10 @@ async fn test_redaction_goes_to_its_own_thread() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let event_cache = client.event_cache();
-    event_cache.subscribe().unwrap();
+    let event_cache = client.event_cache().unwrap();
 
     let room_id = room_id!("!r");
-    let f = EventFactory::new().room(room_id).sender(*ALICE);
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
     // With more threads loaded, a misrouted redaction is less likely to land in
     // the right one by chance.
     let thread_ids =
@@ -289,13 +285,12 @@ async fn test_reply_and_its_redaction_in_one_sync() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let event_cache = client.event_cache();
-    event_cache.subscribe().unwrap();
+    let event_cache = client.event_cache().unwrap();
 
     let room_id = room_id!("!r");
     let thread_id = event_id!("$t");
     let reply_id = event_id!("$reply");
-    let f = EventFactory::new().room(room_id).sender(*ALICE);
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     server.sync_joined_room(&client, room_id).await;
     let (thread, _drop_handles) = event_cache.thread(room_id, thread_id).await.unwrap();
@@ -329,7 +324,7 @@ async fn test_redaction_reaches_a_thread_that_is_not_loaded() {
     let room_id = room_id!("!r");
     let thread_id = event_id!("$t");
     let reply_id = event_id!("$reply");
-    let f = EventFactory::new().room(room_id).sender(*ALICE);
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     // An earlier session stored the room with a counted thread, whose reply it
     // only saw in the room's timeline.
@@ -374,8 +369,7 @@ async fn test_redaction_reaches_a_thread_that_is_not_loaded() {
         .build()
         .await;
 
-    let event_cache = client.event_cache();
-    event_cache.subscribe().unwrap();
+    let event_cache = client.event_cache().unwrap();
 
     server.sync_joined_room(&client, room_id).await;
     let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
@@ -409,14 +403,13 @@ async fn test_reaction_redaction_goes_to_its_thread() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let event_cache = client.event_cache();
-    event_cache.subscribe().unwrap();
+    let event_cache = client.event_cache().unwrap();
 
     let room_id = room_id!("!r");
     let thread_id = event_id!("$t");
     let reply_id = event_id!("$reply");
     let reaction_id = event_id!("$reaction");
-    let f = EventFactory::new().room(room_id).sender(*ALICE);
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     server.sync_joined_room(&client, room_id).await;
     let (thread, _drop_handles) = event_cache.thread(room_id, thread_id).await.unwrap();
@@ -461,13 +454,12 @@ async fn test_redaction_counts_an_uncounted_thread() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let event_cache = client.event_cache();
-    event_cache.subscribe().unwrap();
+    let event_cache = client.event_cache().unwrap();
 
     let room_id = room_id!("!r");
     let thread_id = event_id!("$t");
     let latest_reply_id = event_id!("$latest_reply");
-    let f = EventFactory::new().room(room_id).sender(*ALICE);
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
 
     server.sync_joined_room(&client, room_id).await;
     let (thread, _drop_handles) = event_cache.thread(room_id, thread_id).await.unwrap();

@@ -2101,16 +2101,16 @@ async fn test_sync_thread_subscriptions_need_opt_in_and_an_up_to_date_store() {
     // Syncs a reply in a thread the user unsubscribed from, and returns whether
     // it notifies.
     let sync_reply = async |client: &Client, with_extension: bool, prev_batch: Option<&str>| {
-        let room = assign!(v5::response::Room::default(), {
+        let room = assign!(msc4186::response::Room::default(), {
             required_state: vec![f.member(client.user_id().unwrap()).into_raw_sync_state()],
             timeline: vec![
                 f.text_msg("hi")
-                    .sender(user_id!("@bob:example.com"))
+                    .sender(User::Bob)
                     .in_thread(thread_root, thread_root)
                     .into_raw_sync(),
             ],
         });
-        let thread_subscriptions = assign!(v5::response::ThreadSubscriptions::default(), {
+        let thread_subscriptions = assign!(msc4186::response::ThreadSubscriptions::default(), {
             unsubscribed: BTreeMap::from([(
                 room_id.to_owned(),
                 BTreeMap::from([(thread_root.to_owned(), ThreadUnsubscription::new(uint!(7)))]),
@@ -2126,14 +2126,14 @@ async fn test_sync_thread_subscriptions_need_opt_in_and_an_up_to_date_store() {
                 |config_builder| {
                     config_builder
                         .with_thread_subscriptions_extension(assign!(
-                            v5::request::ThreadSubscriptions::default(),
-                            { enabled: Some(with_extension) }
+                            msc4186::request::ThreadSubscriptions::default(),
+                            { enabled: with_extension }
                         ))
                         .add_list(SlidingSyncList::builder("rooms"))
                 },
-                assign!(v5::Response::new("pos".to_owned()), {
+                assign!(msc4186::Response::new("pos".to_owned()), {
                     rooms: BTreeMap::from([(room_id.to_owned(), room)]),
-                    extensions: assign!(v5::response::Extensions::default(), {
+                    extensions: assign!(msc4186::response::Extensions::default(), {
                         thread_subscriptions,
                     }),
                 }),

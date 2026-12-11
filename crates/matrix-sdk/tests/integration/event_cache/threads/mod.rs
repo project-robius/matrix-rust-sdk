@@ -24,6 +24,7 @@ use ruma::{
         AnySyncTimelineEvent, Mentions, room::message::RoomMessageEventContentWithoutRelation,
     },
     push::{ConditionalPushRule, Ruleset},
+    room_id,
     serde::Raw,
 };
 use strass::assert_let;
@@ -205,7 +206,8 @@ async fn test_ignored_user_empties_threads() {
         assert_let!(VectorDiff::Clear = &diffs[0]);
 
         // The thread's reply count is unknown again, rather than zero.
-        let thread_info = event_cache.thread_info(room_id, thread_root).await.unwrap().unwrap();
+        let thread_info =
+            event_cache.thread_info(room_id.into(), thread_root).await.unwrap().unwrap();
         assert_eq!(thread_info.number_of_replies, None);
         assert!(thread_info.latest_event.is_none());
     }
@@ -337,13 +339,12 @@ async fn test_thread_pagination_stops_at_the_root() {
     let server = MatrixMockServer::new().await;
     let client = client_with_threading_support(&server).await;
 
-    let event_cache = client.event_cache();
-    event_cache.subscribe().unwrap();
+    let event_cache = client.event_cache().unwrap();
 
     let room_id = room_id!("!galette:saucisse.bzh");
     server.sync_joined_room(&client, room_id).await;
 
-    let f = EventFactory::new().room(room_id).sender(*ALICE);
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
     let thread_root = event_id!("$thread_root");
     let replies = [event_id!("$reply0"), event_id!("$reply1"), event_id!("$reply2")];
     let reply =
@@ -417,13 +418,12 @@ async fn test_thread_pagination_fills_a_gap_after_the_root() {
     let server = MatrixMockServer::new().await;
     let client = client_with_threading_support(&server).await;
 
-    let event_cache = client.event_cache();
-    event_cache.subscribe().unwrap();
+    let event_cache = client.event_cache().unwrap();
 
     let room_id = room_id!("!galette:saucisse.bzh");
     server.sync_joined_room(&client, room_id).await;
 
-    let f = EventFactory::new().room(room_id).sender(*ALICE);
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
     let thread_root = event_id!("$thread_root");
     let replies = [event_id!("$reply0"), event_id!("$reply1"), event_id!("$reply2")];
     let reply =
@@ -477,7 +477,7 @@ async fn test_thread_pagination_stops_at_a_stored_root() {
     let client = client_with_threading_support(&server).await;
 
     let room_id = room_id!("!galette:saucisse.bzh");
-    let f = EventFactory::new().room(room_id).sender(*ALICE);
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
     let thread_root = event_id!("$thread_root");
     let replies = [event_id!("$reply0"), event_id!("$reply1")];
     let reply = |event_id| {
@@ -521,8 +521,7 @@ async fn test_thread_pagination_stops_at_a_stored_root() {
         .await
         .unwrap();
 
-    let event_cache = client.event_cache();
-    event_cache.subscribe().unwrap();
+    let event_cache = client.event_cache().unwrap();
     server.sync_joined_room(&client, room_id).await;
 
     let (thread_event_cache, _drop_handles) =

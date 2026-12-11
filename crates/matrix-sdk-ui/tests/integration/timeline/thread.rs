@@ -319,13 +319,14 @@ async fn test_uncomputed_thread_info_does_not_hide_bundled_thread_summary() {
     let (initial_items, mut stream) = timeline.subscribe().await;
     assert!(initial_items.is_empty());
 
-    let f = EventFactory::new().room(room_id).sender(&ALICE);
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
     let thread_event_id = event_id!("$thread_root");
     let latest_event_id = event_id!("$latest_event");
 
     let (_thread_cache, _drop_handles) =
-        client.event_cache().thread(room_id, thread_event_id).await.unwrap();
-    let thread_info = client.event_cache().thread_info(room_id, thread_event_id).await.unwrap();
+        client.event_cache().unwrap().thread(room_id, thread_event_id).await.unwrap();
+    let thread_info =
+        client.event_cache().unwrap().thread_info(room_id, thread_event_id).await.unwrap();
     assert_eq!(thread_info.unwrap().number_of_replies, None);
 
     let event = f
@@ -361,7 +362,7 @@ async fn test_uncomputed_thread_info_does_not_hide_bundled_thread_summary() {
     server
         .sync_room(
             &client,
-            JoinedRoomBuilder::new(room_id).add_timeline_event(f.text_msg("barrier").sender(&BOB)),
+            JoinedRoomBuilder::new(room_id).add_timeline_event(f.text_msg("barrier").sender(User::Bob)),
         )
         .await;
     assert_let_timeout!(Some(_) = stream.next());
@@ -392,7 +393,7 @@ async fn test_bundled_thread_summary_survives_reload_from_store() {
     let (initial_items, mut stream) = timeline.subscribe().await;
     assert!(initial_items.is_empty());
 
-    let f = EventFactory::new().room(room_id).sender(&ALICE);
+    let f = EventFactory::new().room(room_id).sender(User::Alice);
     let thread_event_id = event_id!("$thread_root");
     let latest_event_id = event_id!("$latest_event");
 
