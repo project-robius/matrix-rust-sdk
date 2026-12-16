@@ -27,3 +27,7 @@ failing the request and making the send queue wedge the event being sent.
 A profile update the user sent, i.e. a member event that only changes their
 display name or avatar, no longer counts as an implicit read receipt, since it
 goes out to every room they're in at once and marked all of them as read.
+
+When a server returns an HTML error page or another non-JSON response, the
+HTTP client now logs the status code without dumping the response body on
+each retry and on the final failure.

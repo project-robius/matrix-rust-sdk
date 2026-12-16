@@ -241,7 +241,7 @@ impl HttpClient {
             debug!("Got response");
         }
         fn log_error(e: &HttpError) {
-            error!("Error while sending request: {e:?}");
+            error!("Error while sending request: {e}");
         }
 
         record_request_uri_and_size(&request);

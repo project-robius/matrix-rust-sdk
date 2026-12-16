@@ -173,7 +173,7 @@ impl HttpClient {
                 adjust_backoff(err, backon_suggested_timeout, has_retry_limit)
             })
             .notify(|error, duration| {
-                warn!("Error {error:?} received, will retry in {duration:?}");
+                warn!("Request failed, will retry in {duration:?}: {error}");
             })
             .await
     }
