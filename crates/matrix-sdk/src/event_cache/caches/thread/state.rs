@@ -539,7 +539,6 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
             &self.state.thread_linked_chunk,
             &event_filter,
             &mut read_receipts,
-            None,
         )
         .await;
 

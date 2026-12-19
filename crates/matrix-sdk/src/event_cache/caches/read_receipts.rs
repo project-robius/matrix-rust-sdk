@@ -100,11 +100,20 @@
 //! [`ThreadEventCache`]: super::thread::ThreadEventCache
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::{ControlFlow, Deref, DerefMut},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use matrix_sdk_base::{
+    event_cache::{
+        Gap,
+        store::{DEFAULT_CHUNK_CAPACITY, EventCacheStoreLockGuard},
+    },
+    linked_chunk::{Chunk, ChunkContent},
     read_receipts::{LatestReadReceipt, ReadReceipts},
     serde_helpers::extract_relation,
     store::DynStateStore,
@@ -124,6 +133,7 @@ use ruma::{
         relation::RelationType,
         room::member::MembershipChange,
     },
+    push::Action,
     serde::Raw,
 };
 use tracing::{debug, instrument, trace, warn};
@@ -134,26 +144,35 @@ use super::{
     },
     event_linked_chunk::EventLinkedChunk,
 };
-use crate::event_cache::caches::pagination::BackPaginationOutcome;
 
 /// Number of paginations allowed per read-receipt request: the safety net for a
 /// receipt target that never surfaces.
 const READ_RECEIPT_MAX_BATCHES: usize = 20;
 
 /// Enqueue a fire-and-forget, batch-capped back-pagination for a room whose
-/// read receipt points at an event that isn't loaded yet. It stops as soon as a
-/// batch contains one of `targets`.
-fn paginate_for_read_receipt(
+/// unread counts need older events than the loaded ones.
+///
+/// It stops once `needs_older_events` is false, which every update of the
+/// counts sets. It can't just look for specific events, since the queue merges
+/// requests for the same room, so the ones that a newer request is after would
+/// be lost.
+pub(super) fn paginate_for_read_receipt(
     queue: &BackPaginationQueue,
     room_id: &RoomId,
-    targets: HashSet<OwnedEventId>,
+    needs_older_events: Arc<AtomicBool>,
 ) {
     debug!(%room_id, "started backfill request for read receipts");
 
     let request = BackPaginationRequest {
         room_id: room_id.to_owned(),
         priority: Priority::Normal,
-        stop: Box::new(stop_on_event_ids(targets)),
+        stop: Box::new(move |_| {
+            if needs_older_events.load(Ordering::Relaxed) {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        }),
         batch_size: BATCH_SIZE,
         // A receipt target that never surfaces mustn't reload the whole stored
         // history in memory.
@@ -165,24 +184,6 @@ fn paginate_for_read_receipt(
         // let the request run to completion instead of cancelling it on drop.
         Ok(handle) => handle.detach(),
         Err(err) => warn!(%room_id, "couldn't enqueue a read-receipt backfill request: {err}"),
-    }
-}
-
-/// A stop predicate that fires as soon as a batch loads any of `targets`. With
-/// no targets it never fires, so the request runs to its batch cap.
-fn stop_on_event_ids(
-    targets: HashSet<OwnedEventId>,
-) -> impl FnMut(&BackPaginationOutcome) -> ControlFlow<()> + Send + 'static {
-    move |outcome| {
-        if outcome
-            .events
-            .iter()
-            .any(|event| event.event_id().is_some_and(|id| targets.contains(id)))
-        {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
     }
 }
 
@@ -320,38 +321,82 @@ pub struct RoomReadReceiptEventFilter<'cache> {
     /// Whether thread support is enabled.
     with_threading_support: bool,
 
-    /// The in-thread events of the in-memory linked chunk, if thread support is
-    /// enabled.
-    in_thread_event_ids: HashSet<OwnedEventId>,
+    /// The thread root of each in-thread event that we go through, or that one
+    /// of those relates to, if thread support is enabled.
+    thread_roots: HashMap<OwnedEventId, OwnedEventId>,
+
+    /// The user's own edits and reactions for events that we don't know. Any of
+    /// them may be in a thread, so they can't act as a receipt for the room.
+    unplaced_own_events: HashSet<OwnedEventId>,
 
     /// The state store to access stored receipt events.
     state_store: &'cache DynStateStore,
 }
 
 impl<'cache> RoomReadReceiptEventFilter<'cache> {
-    /// Construct a new [`ReadReceiptsForRoom`].
-    pub fn new(
+    /// Construct a new [`RoomReadReceiptEventFilter`] for the events of the
+    /// in-memory linked chunk.
+    pub async fn new(
         room_event_cache_state: &'cache super::room::RoomEventCacheState,
         state_store: &'cache DynStateStore,
+        store: &EventCacheStoreLockGuard,
     ) -> Self {
+        let room_id = &*room_event_cache_state.room_id;
+        let user_id = &room_event_cache_state.own_user_id;
+        let linked_chunk = room_event_cache_state.room_linked_chunk();
         let with_threading_support = room_event_cache_state.enabled_thread_support;
-        let in_thread_event_ids = if with_threading_support {
-            room_event_cache_state
-                .room_linked_chunk()
-                .events()
-                .filter(|(_pos, event)| extract_thread_root(event.raw()).is_some())
-                .filter_map(|(_pos, event)| event.event_id().map(ToOwned::to_owned))
-                .collect()
-        } else {
-            HashSet::new()
-        };
+        let mut thread_roots = HashMap::new();
+        let mut unplaced_own_events = HashSet::new();
 
-        Self {
-            room_id: &room_event_cache_state.room_id,
-            with_threading_support,
-            in_thread_event_ids,
-            state_store,
+        if with_threading_support {
+            let events = || linked_chunk.events().map(|(_pos, event)| event);
+
+            thread_roots.extend(events().filter_map(|event| {
+                Some((event.event_id()?.to_owned(), extract_thread_root(event.raw())?))
+            }));
+
+            // An edit or a reaction may relate to an event that isn't loaded.
+            // Only look for the ones that can change the counts or act as a
+            // receipt.
+            let unloaded_relations = events()
+                .filter(|event| is_mention(event) || event.sender().as_ref() == Some(user_id))
+                .filter_map(|event| {
+                    let (rel_type, related_event_id) = extract_relation(event.raw())?;
+                    (rel_type != RelationType::Thread
+                        && linked_chunk.find_event(&related_event_id).is_none())
+                    .then_some((
+                        event.event_id()?.to_owned(),
+                        event.sender().as_ref() == Some(user_id),
+                        related_event_id,
+                    ))
+                })
+                .collect::<Vec<_>>();
+
+            for (event_id, is_own, related_event_id) in unloaded_relations {
+                if let Ok(Some(related_event)) = store.find_event(room_id, &related_event_id).await
+                {
+                    if let Some(thread_root) = extract_thread_root(related_event.raw()) {
+                        thread_roots.insert(related_event_id, thread_root);
+                    }
+                } else if is_own {
+                    unplaced_own_events.insert(event_id);
+                }
+            }
         }
+
+        Self { room_id, with_threading_support, thread_roots, unplaced_own_events, state_store }
+    }
+
+    /// Get the root of the thread that one of the events is in.
+    fn thread_root(&self, event: &TimelineEvent) -> Option<OwnedEventId> {
+        // An event relating to an in-thread event, like an edit of a thread
+        // reply, belongs to that thread too, as it does in the timeline and in
+        // the thread event caches. Otherwise it would count as unread in the
+        // room, after any read receipt that the main timeline can send.
+        extract_thread_root(event.raw()).or_else(|| {
+            let (_rel_type, related_event_id) = extract_relation(event.raw())?;
+            self.thread_roots.get(&related_event_id).cloned()
+        })
     }
 }
 
@@ -364,21 +409,11 @@ impl<'cache> EventFilter for RoomReadReceiptEventFilter<'cache> {
         // This type is built from a `RoomEventCacheState`. The room event cache
         // contains all events, including in-thread events. We need to filter
         // them!
-        if !self.with_threading_support {
-            return true;
-        }
-
-        if extract_thread_root(event.raw()).is_some() {
-            return false;
-        }
-
-        // An event relating to an in-thread event, like an edit of a thread
-        // reply, belongs to that thread too, as it does in the timeline and in
-        // the thread event caches. Otherwise it would count as unread in the
-        // room, after any read receipt that the main timeline can send.
-        !extract_relation(event.raw()).is_some_and(|(_rel_type, related_event_id)| {
-            self.in_thread_event_ids.contains(&related_event_id)
-        })
+        !self.with_threading_support
+            || self.thread_root(event).is_none()
+                && event
+                    .event_id()
+                    .is_none_or(|event_id| !self.unplaced_own_events.contains(event_id))
     }
 
     fn receipt_thread_matches(&self, receipt_thread: &ReceiptThread) -> bool {
@@ -485,6 +520,9 @@ const ALL_RECEIPT_TYPES: [ReceiptType; 2] = [ReceiptType::ReadPrivate, ReceiptTy
 /// - it's holding onto a new read receipt we've just received,
 /// - it was a pending receipt for which we found the event now.
 ///
+/// If a pending receipt is on an event that the filter leaves out, i.e. an
+/// in-thread event for a room, then the last event before it is selected.
+///
 /// A receipt returned in this function **must** point to an event that is in
 /// the linked chunk.
 fn select_best_receipt<T>(
@@ -528,13 +566,32 @@ where
 
     let mut receipt = None;
 
-    for (event, event_id) in linked_chunk.revents().filter_map(|(_pos, event)| {
-        event_filter.filter(event).then_some((event, event.event_id()?))
-    }) {
+    // A client without thread support can put its (unthreaded) receipt on an
+    // in-thread event, which also covers the older events in the room.
+    let mut covering_event_ids = Vec::new();
+    let mut is_covered = false;
+
+    for (event, event_id) in
+        linked_chunk.revents().filter_map(|(_pos, event)| Some((event, event.event_id()?)))
+    {
+        if !event_filter.filter(event) {
+            if latest_active == Some(event_id)
+                || pending_receipts.iter().any(|pending| *pending == event_id)
+            {
+                covering_event_ids.push(event_id);
+            }
+            continue;
+        }
+
         if receipt.is_none() {
+            if !covering_event_ids.is_empty() {
+                trace!(covered = %event_id, "an unthreaded receipt covers this; stopping search");
+                receipt = Some(event_id.to_owned());
+                is_covered = true;
+            }
             // Try to see if the latest active receipt is still the most recent
             // receipt.
-            if latest_active == Some(event_id) {
+            else if latest_active == Some(event_id) {
                 // The latest active receipt is still the most recent receipt,
                 // so keep it.
                 trace!(active = %event_id, "the latest active receipt is still the most recent; stopping search");
@@ -580,6 +637,17 @@ where
         });
     }
 
+    if receipt.is_some() {
+        pending_receipts.retain(|pending| !covering_event_ids.contains(&pending.as_ref()));
+    }
+
+    // Keep the latest one until there's a better receipt, since it may cover
+    // more events later on: the ones in a gap, or an edit that's no longer in a
+    // thread since the edited message was redacted.
+    if is_covered {
+        pending_receipts.push(covering_event_ids[0].to_owned());
+    }
+
     receipt
 }
 
@@ -619,6 +687,8 @@ async fn try_find_stored_receipts<T>(
 /// [`ReadReceipts`]'s counts of unread messages, notifications and highlights'
 /// in place.
 ///
+/// Returns whether they need older events than the loaded ones.
+///
 /// See this module's documentation for more information.
 #[instrument(skip_all, fields(room_id = %event_filter.room_id()))]
 pub(crate) async fn compute_unread_counts<T>(
@@ -627,8 +697,8 @@ pub(crate) async fn compute_unread_counts<T>(
     linked_chunk: &EventLinkedChunk,
     event_filter: &T,
     read_receipts: &mut ReadReceipts,
-    back_pagination_queue: Option<&BackPaginationQueue>,
-) where
+) -> bool
+where
     T: EventFilter,
 {
     debug!(?read_receipts, "Starting");
@@ -671,21 +741,9 @@ pub(crate) async fn compute_unread_counts<T>(
         );
 
         debug!(?read_receipts, "after finding a better receipt");
-        return;
-    }
 
-    // Request a pagination: we haven't found a better receipt, but we haven't
-    // even found the latest active receipt! Hand it the receipt event ids we're
-    // chasing so the backfill can stop as soon as one of them is loaded.
-    if let Some(back_pagination_queue) = back_pagination_queue {
-        let targets = read_receipts
-            .pending
-            .iter()
-            .cloned()
-            .chain(read_receipts.latest_active.as_ref().map(|receipt| receipt.event_id.clone()))
-            .collect::<HashSet<_>>();
-
-        paginate_for_read_receipt(back_pagination_queue, event_filter.room_id(), targets);
+        // If there's a gap after the receipt, the counts miss the events in it.
+        return has_gap_after(linked_chunk, &event_id);
     }
 
     // If we haven't returned at this point, it means we don't have any new
@@ -704,6 +762,35 @@ pub(crate) async fn compute_unread_counts<T>(
     }
 
     debug!(?read_receipts, "no better receipt");
+
+    // We haven't found a better receipt, but we haven't even found the latest
+    // active receipt!
+    true
+}
+
+/// Is there a gap somewhere after the given event?
+fn has_gap_after(linked_chunk: &EventLinkedChunk, event_id: &EventId) -> bool {
+    chunks_after(linked_chunk, event_id).any(|chunk| chunk.is_gap())
+}
+
+/// Get the chunks after the one that has the given event, so all the loaded
+/// ones if the event isn't loaded.
+fn chunks_after<'a>(
+    linked_chunk: &'a EventLinkedChunk,
+    event_id: &'a EventId,
+) -> impl Iterator<Item = &'a Chunk<DEFAULT_CHUNK_CAPACITY, TimelineEvent, Gap>> {
+    linked_chunk.rchunks().take_while(move |chunk| match chunk.content() {
+        ChunkContent::Gap(_) => true,
+        ChunkContent::Items(events) => {
+            events.iter().all(|event| event.event_id() != Some(event_id))
+        }
+    })
+}
+
+/// Does the event mention the user, going by its push actions?
+fn is_mention(event: &TimelineEvent) -> bool {
+    event.push_actions().is_some_and(|actions| actions.iter().any(Action::is_highlight))
+        && !is_redacted(event.raw())
 }
 
 /// Is the event worth marking a timeline as unread?
@@ -882,37 +969,9 @@ mod tests {
 
     use super::{
         EventFilter, MaybeReceiptEventContent, ReadReceiptsExt as _, RoomReadReceiptEventFilter,
-        marks_as_unread, select_best_receipt, stop_on_event_ids,
+        marks_as_unread, select_best_receipt,
     };
-    use crate::event_cache::caches::{
-        event_linked_chunk::EventLinkedChunk, pagination::BackPaginationOutcome,
-    };
-
-    /// `stop_on_event_ids` breaks as soon as one of its target ids is loaded;
-    /// with no targets it never breaks (falls back to the batch cap).
-    #[test]
-    fn test_stop_on_event_ids() {
-        use std::collections::HashSet;
-
-        use matrix_sdk_test::User;
-
-        let f = EventFactory::new().default_room().sender(User::Bob);
-        let outcome = BackPaginationOutcome {
-            reached_start: false,
-            events: vec![
-                f.text_msg("a").event_id(event_id!("$1")).into_event(),
-                f.text_msg("b").event_id(event_id!("$2")).into_event(),
-            ],
-            from_network: false,
-        };
-
-        // A target present in the batch → stop.
-        assert!(stop_on_event_ids(HashSet::from([owned_event_id!("$2")]))(&outcome).is_break());
-        // No target in the batch → keep going.
-        assert!(stop_on_event_ids(HashSet::from([owned_event_id!("$3")]))(&outcome).is_continue());
-        // No targets at all → never stops on content.
-        assert!(stop_on_event_ids(HashSet::new())(&outcome).is_continue());
-    }
+    use crate::event_cache::caches::event_linked_chunk::EventLinkedChunk;
 
     #[test]
     fn test_room_message_marks_as_unread() {
@@ -1254,7 +1313,8 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: true,
-            in_thread_event_ids: Default::default(),
+            thread_roots: Default::default(),
+            unplaced_own_events: Default::default(),
             state_store: &state_store,
         };
 
@@ -1314,7 +1374,8 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
-            in_thread_event_ids: Default::default(),
+            thread_roots: Default::default(),
+            unplaced_own_events: Default::default(),
             state_store: &state_store,
         };
 
@@ -1365,7 +1426,8 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
-            in_thread_event_ids: Default::default(),
+            thread_roots: Default::default(),
+            unplaced_own_events: Default::default(),
             state_store: &state_store,
         };
 
@@ -1410,7 +1472,8 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
-            in_thread_event_ids: Default::default(),
+            thread_roots: Default::default(),
+            unplaced_own_events: Default::default(),
             state_store: &state_store,
         };
 
@@ -1460,7 +1523,8 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
-            in_thread_event_ids: Default::default(),
+            thread_roots: Default::default(),
+            unplaced_own_events: Default::default(),
             state_store: &state_store,
         };
 
@@ -1511,7 +1575,8 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
-            in_thread_event_ids: Default::default(),
+            thread_roots: Default::default(),
+            unplaced_own_events: Default::default(),
             state_store: &state_store,
         };
 
@@ -1560,7 +1625,8 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
-            in_thread_event_ids: Default::default(),
+            thread_roots: Default::default(),
+            unplaced_own_events: Default::default(),
             state_store: &state_store,
         };
 
@@ -1616,7 +1682,8 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
-            in_thread_event_ids: Default::default(),
+            thread_roots: Default::default(),
+            unplaced_own_events: Default::default(),
             state_store: &state_store,
         };
 

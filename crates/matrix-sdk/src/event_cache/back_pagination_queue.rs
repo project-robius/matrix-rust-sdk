@@ -650,7 +650,9 @@ async fn run_request(
             break BackPaginationStopReason::ReachedTimelineStart;
         }
 
-        if outcome.events.is_empty() {
+        // A batch from the network is also empty if we already had all of its
+        // events, i.e. it closed a gap, so there's more to load from the store.
+        if outcome.events.is_empty() && !outcome.from_network {
             break BackPaginationStopReason::NoDataAvailable;
         }
 

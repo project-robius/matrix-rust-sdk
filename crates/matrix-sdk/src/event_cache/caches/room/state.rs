@@ -12,7 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::iter::empty;
+use std::{
+    iter::empty,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use eyeball::SharedObservable;
 use eyeball_im::VectorDiff;
@@ -57,6 +63,7 @@ use super::{
         pagination::SharedPaginationStatus,
         read_receipts::{
             MaybeReceiptEventContent, RoomReadReceiptEventFilter, compute_unread_counts,
+            paginate_for_read_receipt,
         },
         subscriber::SubscribersHandle,
     },
@@ -109,6 +116,10 @@ pub struct RoomEventCacheState {
 
     /// A handle to the shared back-pagination queue.
     back_pagination_queue: Option<BackPaginationQueue>,
+
+    /// Whether the unread counts need older events than the loaded ones, as of
+    /// their latest update. See [`paginate_for_read_receipt`].
+    needs_older_events: Arc<AtomicBool>,
 }
 
 impl RoomEventCacheState {
@@ -200,6 +211,7 @@ impl RoomEventCacheState {
             waited_for_initial_prev_token: false,
             subscribers_handle: Default::default(),
             back_pagination_queue,
+            needs_older_events: Default::default(),
         })
     }
 
@@ -737,15 +749,15 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         let mut read_receipts = prev_read_receipts.clone();
 
         let client = room.client();
-        let event_filter = RoomReadReceiptEventFilter::new(&self.state, client.state_store());
+        let event_filter =
+            RoomReadReceiptEventFilter::new(&self.state, client.state_store(), &self.store).await;
 
-        compute_unread_counts(
+        let needs_older_events = compute_unread_counts(
             &self.state.own_user_id,
             receipt_event,
             &self.state.room_linked_chunk,
             &event_filter,
             &mut read_receipts,
-            self.state.back_pagination_queue.as_ref(),
         )
         .await;
 
@@ -763,6 +775,18 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             if let Err(error) = result {
                 error!(room_id = ?room.room_id(), ?error, "Failed to save the changes");
             }
+        }
+
+        // A back-pagination that's already running goes by this too.
+        self.state.needs_older_events.store(needs_older_events, Ordering::Relaxed);
+
+        if needs_older_events && let Some(back_pagination_queue) = &self.state.back_pagination_queue
+        {
+            paginate_for_read_receipt(
+                back_pagination_queue,
+                &self.state.room_id,
+                self.state.needs_older_events.clone(),
+            );
         }
 
         Ok(())
