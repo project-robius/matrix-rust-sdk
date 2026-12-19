@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::Not,
     sync::Arc,
 };
@@ -24,16 +24,18 @@ use eyeball_im::VectorDiff;
 use matrix_sdk_base::{
     ThreadingSupport,
     event_cache::Event,
-    linked_chunk::Position,
-    sync::{JoinedRoomUpdate, LeftRoomUpdate},
+    linked_chunk::{ChunkContent, LinkedChunkId, Position},
+    sync::{JoinedRoomUpdate, LeftRoomUpdate, Timeline},
 };
 use ruma::{OwnedEventId, RoomId, room_version_rules::RoomVersionRules};
 use tokio::sync::{
-    OnceCell, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, broadcast::Sender, mpsc,
+    Mutex, MutexGuard, OnceCell, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock,
+    broadcast::Sender, mpsc,
 };
 
 use self::{
-    room::RoomEventCacheUpdate, subscriber::AutoShrinkMessage, thread::ThreadEventCacheUpdate,
+    read_receipts::MaybeReceiptEventContent, room::RoomEventCacheUpdate,
+    subscriber::AutoShrinkMessage, thread::ThreadEventCacheUpdate,
 };
 use super::{
     EventCacheError, EventsOrigin, Result, back_pagination_queue::BackPaginationQueue, states,
@@ -75,6 +77,11 @@ pub(super) struct Caches {
     // An `Arc` is used to get an owned lock.
     pub event_focused:
         Arc<RwLock<HashMap<event_focused::EventFocusedCacheKey, event_focused::EventFocusedCache>>>,
+
+    /// Held while new events are being added to the room and then to its
+    /// threads, so that a sync and a back-pagination can't mix up the order of
+    /// a thread's events.
+    threads_update_lock: Mutex<()>,
 
     /// Internals data, used to lazily create caches.
     internals: CachesInternals,
@@ -176,6 +183,7 @@ impl Caches {
             threads: Arc::new(RwLock::new(HashMap::new())),
             pinned_events: OnceCell::new(),
             event_focused: Arc::new(RwLock::new(HashMap::new())),
+            threads_update_lock: Mutex::new(()),
             internals: CachesInternals {
                 state: state.clone(),
                 auto_shrink_sender,
@@ -305,7 +313,9 @@ impl Caches {
 
     /// Update all the event caches with a [`JoinedRoomUpdate`].
     pub(super) async fn handle_joined_room_update(&self, updates: JoinedRoomUpdate) -> Result<()> {
-        let Self { room, threads: _, pinned_events, event_focused, internals } = &self;
+        let Self { room, threads: _, pinned_events, event_focused, threads_update_lock, internals } =
+            &self;
+        let _threads_update_guard = threads_update_lock.lock().await;
 
         // This method will compute a `JoinedRoomUpdate` for each cache. The
         // game is to avoid cloning useless data or to clone as few data as
@@ -441,9 +451,156 @@ impl Caches {
         Ok(())
     }
 
+    /// Keep anything else from adding events to the room's threads.
+    async fn lock_threads_update(&self) -> MutexGuard<'_, ()> {
+        self.threads_update_lock.lock().await
+    }
+
+    /// Sort the events that a back-pagination found in a gap of the room into
+    /// its threads, since they missed these events too.
+    ///
+    /// `gap_events` are from newest to oldest, like the response.
+    ///
+    /// This must be called before the room handles the events, while a
+    /// redaction's target still says which thread it's part of. The result also
+    /// includes the in-thread events after the gap, so that each thread can put
+    /// them in the right order.
+    async fn aggregate_gap_events_for_threads(
+        &self,
+        gap_token: &str,
+        gap_events: &[Event],
+    ) -> Result<HashMap<OwnedEventId, Vec<Event>>> {
+        let all_states_lock = states::CacheStateLock::new(
+            states::selectors::AllStatesSelector::new(self.room.room_id().to_owned()),
+            self.internals.state.clone(),
+        );
+        let all_states = all_states_lock.read().await?;
+
+        let Some(room_state) = all_states.room().filter(|room| room.enabled_thread_support) else {
+            return Ok(HashMap::new());
+        };
+
+        let timeline = {
+            let mut events_after_gap = Vec::new();
+            let mut chunks = room_state.room_linked_chunk().rchunks();
+
+            // Without anything before the gap, these events are only older
+            // history.
+            let is_gap_in_known_history = loop {
+                let Some(chunk) = chunks.next() else { break false };
+
+                match chunk.content() {
+                    ChunkContent::Items(events) => events_after_gap.extend(events.iter().rev()),
+                    ChunkContent::Gap(gap) => {
+                        break gap.token == gap_token
+                            && (chunk.lazy_previous().is_some() || chunks.next().is_some());
+                    }
+                }
+            };
+
+            if !is_gap_in_known_history {
+                return Ok(HashMap::new());
+            }
+
+            Timeline {
+                limited: false,
+                prev_batch: None,
+                events: gap_events
+                    .iter()
+                    .rev()
+                    .chain(events_after_gap.into_iter().rev())
+                    .cloned()
+                    .collect(),
+            }
+        };
+
+        let timelines = aggregator::aggregate_timeline_and_read_receipts_for_threads(
+            &timeline,
+            BTreeMap::new(),
+            all_states.threads(),
+            all_states.room(),
+            &self.internals.room_version_rules.redaction,
+        )
+        .await?;
+
+        let gap_event_ids =
+            gap_events.iter().filter_map(|event| event.event_id()).collect::<HashSet<_>>();
+        let all_event_ids = timeline
+            .events
+            .iter()
+            .filter_map(|event| event.event_id().map(ToOwned::to_owned))
+            .collect::<Vec<_>>();
+        let mut events_by_thread = HashMap::new();
+
+        for (thread_id, (thread_timeline, _read_receipts)) in timelines {
+            let mut event_ids = thread_timeline
+                .events
+                .iter()
+                .filter_map(|event| event.event_id().map(ToOwned::to_owned))
+                .collect::<HashSet<_>>();
+
+            if !event_ids.iter().any(|event_id| gap_event_ids.contains(&**event_id)) {
+                continue;
+            }
+
+            // The thread may have more events from after the gap, which don't
+            // say which thread they're part of anymore.
+            let linked_chunk_id = LinkedChunkId::Thread(self.room.room_id(), &thread_id);
+            event_ids.extend(
+                all_states
+                    .store
+                    .filter_duplicated_events(linked_chunk_id, all_event_ids.clone())
+                    .await?
+                    .into_iter()
+                    .map(|(event_id, _position)| event_id),
+            );
+
+            let events = timeline
+                .events
+                .iter()
+                .filter(|event| {
+                    event.event_id().is_some_and(|event_id| event_ids.contains(event_id))
+                })
+                .cloned()
+                .collect();
+            events_by_thread.insert(thread_id, events);
+        }
+
+        Ok(events_by_thread)
+    }
+
+    /// Add the events from [`Self::aggregate_gap_events_for_threads`] to their
+    /// threads.
+    ///
+    /// `remaining_gap_token` is the token for what's left of the gap, if any.
+    async fn handle_gap_events_for_threads(
+        &self,
+        events_by_thread: HashMap<OwnedEventId, Vec<Event>>,
+        remaining_gap_token: Option<String>,
+    ) -> Result<()> {
+        for (thread_id, events) in events_by_thread {
+            let thread = self.thread(thread_id).await?;
+            let timeline = Timeline {
+                limited: remaining_gap_token.is_some(),
+                prev_batch: remaining_gap_token.clone(),
+                events,
+            };
+
+            thread.handle_joined_room_update(timeline, MaybeReceiptEventContent::none()).await?;
+
+            if let Some(new_thread_summary) = thread.update_thread_summary().await? {
+                self.room.update_thread_summary(thread.thread_id(), new_thread_summary)?;
+            }
+        }
+
+        Ok(())
+    }
+
     /// Update all the event caches with a [`LeftRoomUpdate`].
     pub(super) async fn handle_left_room_update(&self, updates: LeftRoomUpdate) -> Result<()> {
-        let Self { room, threads: _, pinned_events, event_focused, internals } = &self;
+        let Self { room, threads: _, pinned_events, event_focused, threads_update_lock, internals } =
+            &self;
+        let _threads_update_guard = threads_update_lock.lock().await;
 
         // This method will compute a `JoinedRoomUpdate` for each cache. The
         // game is to avoid cloning useless data or to clone as few data as

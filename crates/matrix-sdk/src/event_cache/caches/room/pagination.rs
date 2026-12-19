@@ -18,6 +18,7 @@
 //! [`RoomEventCache`]: super::super::super::RoomEventCache
 
 use std::{
+    collections::HashMap,
     fmt,
     iter::empty,
     pin::Pin,
@@ -27,13 +28,14 @@ use std::{
 
 use eyeball::{SharedObservable, Subscriber};
 use futures_core::{Stream, ready};
+use futures_util::future::OptionFuture;
 use matrix_sdk_base::{
     event_cache::{Event, Gap},
     linked_chunk::{ChunkContent, LinkedChunkId, Update},
 };
 use pin_project_lite::pin_project;
 use ruma::api::Direction;
-use tracing::{error, trace};
+use tracing::{error, trace, warn};
 
 pub use super::super::pagination::PaginationStatus;
 use super::{
@@ -343,6 +345,28 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
         prev_token: Option<String>,
         mut new_token: Option<String>,
     ) -> Result<Option<BackPaginationOutcome>> {
+        // If this is a gap in the history that we know, the room's threads have
+        // missed these events too. A problem with them shouldn't get in the
+        // room's way.
+        let event_cache =
+            self.weak_room.get().and_then(|room| room.client().event_cache().cloned());
+        let caches = OptionFuture::from(
+            event_cache.as_ref().map(|cache| cache.inner.all_caches_for_room(&self.room_id)),
+        )
+        .await
+        .and_then(Result::ok);
+        let _threads_update_guard =
+            OptionFuture::from(caches.as_ref().map(|caches| caches.lock_threads_update())).await;
+        let events_by_thread = if let (Some(caches), Some(gap_token)) = (&caches, &prev_token) {
+            caches
+                .aggregate_gap_events_for_threads(gap_token, &events)
+                .await
+                .inspect_err(|error| warn!(%error, "couldn't sort a gap's events into threads"))
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+
         let mut state = self.state.write().await?;
 
         // Check that the previous token still exists; otherwise it's a sign
@@ -395,6 +419,10 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
         // Only inserting the new events when replacing PB1 would result in a
         // timeline ordering of [D, E, F, A, B, C], which is incorrect. So we do
         // have to remove all the events, in case this happens (see also #4746).
+
+        // The gap is closed once we reach an event that we knew from before it.
+        let remaining_gap_token =
+            new_token.clone().filter(|_| in_store_duplicated_event_ids.is_empty());
 
         if !all_duplicates {
             // Let's forget all the previous events.
@@ -453,6 +481,16 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
                 }),
                 Some(RoomEventCacheGenericUpdate { room_id: self.room_id.clone() }),
             );
+        }
+
+        drop(state);
+
+        if let Some(caches) = &caches
+            && !events.is_empty()
+            && let Err(error) =
+                caches.handle_gap_events_for_threads(events_by_thread, remaining_gap_token).await
+        {
+            warn!(%error, "couldn't add a gap's events to their threads");
         }
 
         Ok(Some(BackPaginationOutcome { events, reached_start, from_network: true }))
