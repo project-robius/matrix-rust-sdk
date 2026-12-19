@@ -101,7 +101,7 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
-    ops::{ControlFlow, Deref, DerefMut, Not},
+    ops::{ControlFlow, Deref, DerefMut},
 };
 
 use matrix_sdk_base::{
@@ -320,6 +320,10 @@ pub struct RoomReadReceiptEventFilter<'cache> {
     /// Whether thread support is enabled.
     with_threading_support: bool,
 
+    /// The in-thread events of the in-memory linked chunk, if thread support is
+    /// enabled.
+    in_thread_event_ids: HashSet<OwnedEventId>,
+
     /// The state store to access stored receipt events.
     state_store: &'cache DynStateStore,
 }
@@ -330,9 +334,22 @@ impl<'cache> RoomReadReceiptEventFilter<'cache> {
         room_event_cache_state: &'cache super::room::RoomEventCacheState,
         state_store: &'cache DynStateStore,
     ) -> Self {
+        let with_threading_support = room_event_cache_state.enabled_thread_support;
+        let in_thread_event_ids = if with_threading_support {
+            room_event_cache_state
+                .room_linked_chunk()
+                .events()
+                .filter(|(_pos, event)| extract_thread_root(event.raw()).is_some())
+                .filter_map(|(_pos, event)| event.event_id().map(ToOwned::to_owned))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
         Self {
             room_id: &room_event_cache_state.room_id,
-            with_threading_support: room_event_cache_state.enabled_thread_support,
+            with_threading_support,
+            in_thread_event_ids,
             state_store,
         }
     }
@@ -347,7 +364,21 @@ impl<'cache> EventFilter for RoomReadReceiptEventFilter<'cache> {
         // This type is built from a `RoomEventCacheState`. The room event cache
         // contains all events, including in-thread events. We need to filter
         // them!
-        (self.with_threading_support && extract_thread_root(event.raw()).is_some()).not()
+        if !self.with_threading_support {
+            return true;
+        }
+
+        if extract_thread_root(event.raw()).is_some() {
+            return false;
+        }
+
+        // An event relating to an in-thread event, like an edit of a thread
+        // reply, belongs to that thread too, as it does in the timeline and in
+        // the thread event caches. Otherwise it would count as unread in the
+        // room, after any read receipt that the main timeline can send.
+        !extract_relation(event.raw()).is_some_and(|(_rel_type, related_event_id)| {
+            self.in_thread_event_ids.contains(&related_event_id)
+        })
     }
 
     fn receipt_thread_matches(&self, receipt_thread: &ReceiptThread) -> bool {
@@ -1223,6 +1254,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: true,
+            in_thread_event_ids: Default::default(),
             state_store: &state_store,
         };
 
@@ -1282,6 +1314,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
+            in_thread_event_ids: Default::default(),
             state_store: &state_store,
         };
 
@@ -1332,6 +1365,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
+            in_thread_event_ids: Default::default(),
             state_store: &state_store,
         };
 
@@ -1376,6 +1410,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
+            in_thread_event_ids: Default::default(),
             state_store: &state_store,
         };
 
@@ -1425,6 +1460,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
+            in_thread_event_ids: Default::default(),
             state_store: &state_store,
         };
 
@@ -1475,6 +1511,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
+            in_thread_event_ids: Default::default(),
             state_store: &state_store,
         };
 
@@ -1523,6 +1560,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
+            in_thread_event_ids: Default::default(),
             state_store: &state_store,
         };
 
@@ -1578,6 +1616,7 @@ mod tests {
         let event_filter = RoomReadReceiptEventFilter {
             room_id: room_id.into(),
             with_threading_support: false,
+            in_thread_event_ids: Default::default(),
             state_store: &state_store,
         };
 
