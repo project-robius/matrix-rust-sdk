@@ -288,6 +288,12 @@ impl RoomEventCache {
         Ok(())
     }
 
+    /// Update the room's unread counts and mentions, after the user read one of
+    /// its threads.
+    pub(super) async fn update_read_receipts(&self) -> Result<()> {
+        self.inner.state.write().await?.update_read_receipts(None, &[]).await
+    }
+
     /// Handle an update from a left room.
     #[instrument(skip_all, fields(room_id = %self.room_id()))]
     pub(super) async fn handle_left_room_update(

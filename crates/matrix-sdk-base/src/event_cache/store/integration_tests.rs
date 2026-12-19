@@ -1672,11 +1672,22 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         // missing.
         let ThreadInfo { number_of_replies: _, latest_event: _, read_receipts } =
             self.load_thread_info(room_id.into(), thread_id, true).await.unwrap().unwrap();
-        let ReadReceipts { num_unread, num_notifications, num_mentions, latest_active, pending } =
-            read_receipts;
+        let ReadReceipts {
+            num_unread,
+            num_notifications,
+            num_mentions,
+            thread_mentions,
+            thread_mentions_since,
+            thread_mentions_gap,
+            latest_active,
+            pending,
+        } = read_receipts;
         assert_eq!(num_unread, 0);
         assert_eq!(num_notifications, 0);
         assert_eq!(num_mentions, 0);
+        assert!(thread_mentions.is_empty());
+        assert!(thread_mentions_since.is_none());
+        assert!(thread_mentions_gap.is_none());
         assert!(latest_active.is_none());
         assert!(pending.is_empty());
 
@@ -1687,11 +1698,22 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         let mut thread_info =
             self.load_thread_info(room_id.into(), thread_id, false).await.unwrap().unwrap();
         let ThreadInfo { number_of_replies: _, latest_event: _, read_receipts } = &thread_info;
-        let ReadReceipts { num_unread, num_notifications, num_mentions, latest_active, pending } =
-            read_receipts;
+        let ReadReceipts {
+            num_unread,
+            num_notifications,
+            num_mentions,
+            thread_mentions,
+            thread_mentions_since,
+            thread_mentions_gap,
+            latest_active,
+            pending,
+        } = read_receipts;
         assert_eq!(*num_unread, 0);
         assert_eq!(*num_notifications, 0);
         assert_eq!(*num_mentions, 0);
+        assert!(thread_mentions.is_empty());
+        assert!(thread_mentions_since.is_none());
+        assert!(thread_mentions_gap.is_none());
         assert!(latest_active.is_none());
         assert!(pending.is_empty());
 
@@ -1705,11 +1727,22 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         // We must get the updated `ThreadInfo`.
         let ThreadInfo { number_of_replies: _, latest_event: _, read_receipts } =
             self.load_thread_info(room_id.into(), thread_id, true).await.unwrap().unwrap();
-        let ReadReceipts { num_unread, num_notifications, num_mentions, latest_active, pending } =
-            read_receipts;
+        let ReadReceipts {
+            num_unread,
+            num_notifications,
+            num_mentions,
+            thread_mentions,
+            thread_mentions_since,
+            thread_mentions_gap,
+            latest_active,
+            pending,
+        } = read_receipts;
         assert_eq!(num_unread, 1);
         assert_eq!(num_notifications, 2);
         assert_eq!(num_mentions, 0);
+        assert!(thread_mentions.is_empty());
+        assert!(thread_mentions_since.is_none());
+        assert!(thread_mentions_gap.is_none());
         assert!(latest_active.is_none());
         assert!(pending.is_empty());
     }

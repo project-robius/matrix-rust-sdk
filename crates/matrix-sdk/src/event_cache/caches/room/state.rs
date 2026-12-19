@@ -63,7 +63,7 @@ use super::{
         pagination::SharedPaginationStatus,
         read_receipts::{
             MaybeReceiptEventContent, RoomReadReceiptEventFilter, compute_unread_counts,
-            paginate_for_read_receipt,
+            paginate_for_read_receipt, update_thread_mentions, update_thread_mentions_gap,
         },
         subscriber::SubscribersHandle,
     },
@@ -195,6 +195,15 @@ impl RoomEventCacheState {
             }
         };
 
+        // The client may have been closed before it could fill this gap.
+        let has_gap =
+            weak_room.get().is_some_and(|room| room.read_receipts().thread_mentions_gap.is_some());
+        let needs_older_events = Arc::new(AtomicBool::new(has_gap));
+
+        if has_gap && let Some(back_pagination_queue) = &back_pagination_queue {
+            paginate_for_read_receipt(back_pagination_queue, &room_id, needs_older_events.clone());
+        }
+
         Ok(RoomEventCacheState {
             own_user_id,
             enabled_thread_support,
@@ -211,7 +220,7 @@ impl RoomEventCacheState {
             waited_for_initial_prev_token: false,
             subscribers_handle: Default::default(),
             back_pagination_queue,
-            needs_older_events: Default::default(),
+            needs_older_events,
         })
     }
 
@@ -729,16 +738,20 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             }
         }
 
-        self.update_read_receipts(receipt_event).await?;
+        self.update_read_receipts(receipt_event, &[]).await?;
 
         Ok(())
     }
 
     /// Update read receipts for all events in the room, based on the current
     /// state of the in-memory linked chunk.
+    ///
+    /// `unloaded_events` are stored events that just got decrypted, which may
+    /// mention the user in a thread.
     pub async fn update_read_receipts(
         &mut self,
         receipt_event: Option<&ReceiptEventContent>,
+        unloaded_events: &[Event],
     ) -> Result<(), EventCacheError> {
         let Some(room) = self.state.weak_room.get() else {
             debug!("can't update read receipts: client's closing");
@@ -748,11 +761,20 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         let prev_read_receipts = room.read_receipts().clone();
         let mut read_receipts = prev_read_receipts.clone();
 
-        let client = room.client();
-        let event_filter =
-            RoomReadReceiptEventFilter::new(&self.state, client.state_store(), &self.store).await;
+        // `update_thread_mentions` compares the order of events, including the
+        // ones that were just added.
+        self.state.room_linked_chunk.order_tracker.flush_updates(false);
 
-        let needs_older_events = compute_unread_counts(
+        let client = room.client();
+        let event_filter = RoomReadReceiptEventFilter::new(
+            &self.state,
+            client.state_store(),
+            &self.store,
+            unloaded_events,
+        )
+        .await;
+
+        let mut needs_older_events = compute_unread_counts(
             &self.state.own_user_id,
             receipt_event,
             &self.state.room_linked_chunk,
@@ -760,6 +782,29 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             &mut read_receipts,
         )
         .await;
+
+        if self.state.enabled_thread_support {
+            needs_older_events |=
+                update_thread_mentions_gap(&self.state.room_linked_chunk, &mut read_receipts);
+
+            if let Err(error) = update_thread_mentions(
+                &self.state.own_user_id,
+                &self.state.room_linked_chunk,
+                unloaded_events,
+                &event_filter,
+                &self.store,
+                prev_read_receipts.latest_active.as_ref().map(|receipt| &*receipt.event_id),
+                &mut read_receipts,
+            )
+            .await
+            {
+                error!(
+                    room_id = ?room.room_id(),
+                    ?error,
+                    "Failed to update the unread mentions in threads"
+                );
+            }
+        }
 
         if prev_read_receipts != read_receipts {
             // The read receipt has changed! Do a little dance to update the

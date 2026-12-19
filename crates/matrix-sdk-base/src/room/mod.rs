@@ -235,6 +235,13 @@ impl Room {
         self.info.read().read_receipts.num_mentions
     }
 
+    /// Get the number of unread mentions in this room's threads (computed
+    /// client-side), which [`Self::num_unread_mentions`] leaves out if thread
+    /// support is enabled.
+    pub fn num_unread_thread_mentions(&self) -> u64 {
+        self.info.read().read_receipts.thread_mentions.len() as u64
+    }
+
     /// Get the detailed information about read receipts for the room.
     pub fn read_receipts(&self) -> ReadReceipts {
         self.info.read().read_receipts.clone()

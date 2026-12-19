@@ -24,7 +24,7 @@
 use std::num::NonZeroUsize;
 
 use matrix_sdk_common::ring_buffer::RingBuffer;
-use ruma::OwnedEventId;
+use ruma::{MilliSecondsSinceUnixEpoch, OwnedEventId};
 use serde::{Deserialize, Serialize};
 
 /// The latest read receipt known for a room.
@@ -33,6 +33,16 @@ pub struct LatestReadReceipt {
     /// The id of the event the read receipt is referring to. (Not the read
     /// receipt event id.)
     pub event_id: OwnedEventId,
+}
+
+/// A mention of the user in a thread that they haven't read yet.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct UnreadThreadMention {
+    /// The id of the event that mentions the user.
+    pub event_id: OwnedEventId,
+
+    /// The id of the root event of its thread.
+    pub thread_root: OwnedEventId,
 }
 
 /// Public data about read receipts collected during processing of that room.
@@ -47,6 +57,24 @@ pub struct ReadReceipts {
     /// Does the room have messages causing highlights for the users? (aka
     /// mentions)
     pub num_mentions: u64,
+
+    /// The unread mentions in the room's threads, in no particular order, if
+    /// thread support is enabled. The counts above don't include them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thread_mentions: Vec<UnreadThreadMention>,
+
+    /// The time from which on mentions are added to [`Self::thread_mentions`].
+    ///
+    /// It's the time of the first latest active receipt that we knew of: the
+    /// user was likely done with anything older long ago, so loading older
+    /// events must not bring it up again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_mentions_since: Option<MilliSecondsSinceUnixEpoch>,
+
+    /// The last event before a gap that may hide more mentions in threads,
+    /// until that gap is filled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_mentions_gap: Option<OwnedEventId>,
 
     /// The latest read receipt (main-threaded or unthreaded) known for the
     /// room.
@@ -70,6 +98,9 @@ impl Default for ReadReceipts {
             num_unread: Default::default(),
             num_notifications: Default::default(),
             num_mentions: Default::default(),
+            thread_mentions: Default::default(),
+            thread_mentions_since: Default::default(),
+            thread_mentions_gap: Default::default(),
             latest_active: Default::default(),
             pending: new_nonempty_ring_buffer(),
         }

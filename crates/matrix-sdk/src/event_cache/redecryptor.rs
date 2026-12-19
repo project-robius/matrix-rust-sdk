@@ -496,6 +496,7 @@ impl EventCacheInner {
             let mut state = room_cache.state().write().await?;
 
             let mut maybe_resolved_in_memory_events = Vec::new();
+            let mut resolved_unloaded_events = Vec::new();
 
             for resolved_utd in resolved_utds {
                 // Try to locate the event (either in-store or in-memory).
@@ -507,6 +508,9 @@ impl EventCacheInner {
                     // in-memory UTDs.
                     if matches!(location, EventLocation::Memory(_)) {
                         maybe_resolved_in_memory_events.push(maybe_resolved_event.clone());
+                    } else {
+                        resolved_unloaded_events
+                            .extend(maybe_resolved_event.as_resolved().cloned());
                     }
 
                     // Even is known, let's keep it for later, even if
@@ -556,6 +560,11 @@ impl EventCacheInner {
                     }),
                     Some(RoomEventCacheGenericUpdate { room_id: room_id.to_owned() }),
                 );
+            }
+
+            // The unread counts only went through the events in memory.
+            if !resolved_unloaded_events.is_empty() {
+                state.update_read_receipts(None, &resolved_unloaded_events).await?;
             }
         }
 

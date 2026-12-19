@@ -347,6 +347,7 @@ impl Caches {
             thread_read_receipts,
             own_thread_read_receipts,
         } = EphemeralEvents::from_sync(room.own_user_id(), original_ephemeral);
+        let has_own_thread_read_receipts = own_thread_read_receipts.is_empty().not();
 
         // Threads are aggregated before the room handles this sync, while a
         // redaction's target still says which thread it's part of.
@@ -381,6 +382,11 @@ impl Caches {
                 avatar_changes,
             )
             .await?;
+
+            // The room keeps track of the unread mentions in its threads.
+            if has_own_thread_read_receipts {
+                room.update_read_receipts().await?;
+            }
 
             // Broadcast the read receipts, regardless of their user ids. These
             // will be later handled by other components, like the timeline.

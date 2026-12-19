@@ -101,6 +101,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    iter::once,
     ops::{ControlFlow, Deref, DerefMut},
     sync::{
         Arc,
@@ -113,8 +114,8 @@ use matrix_sdk_base::{
         Gap,
         store::{DEFAULT_CHUNK_CAPACITY, EventCacheStoreLockGuard},
     },
-    linked_chunk::{Chunk, ChunkContent},
-    read_receipts::{LatestReadReceipt, ReadReceipts},
+    linked_chunk::{Chunk, ChunkContent, LinkedChunkId},
+    read_receipts::{LatestReadReceipt, ReadReceipts, UnreadThreadMention},
     serde_helpers::extract_relation,
     store::DynStateStore,
 };
@@ -139,8 +140,11 @@ use ruma::{
 use tracing::{debug, instrument, trace, warn};
 
 use super::{
-    super::back_pagination_queue::{
-        BATCH_SIZE, BackPaginationLimit, BackPaginationQueue, BackPaginationRequest, Priority,
+    super::{
+        Result,
+        back_pagination_queue::{
+            BATCH_SIZE, BackPaginationLimit, BackPaginationQueue, BackPaginationRequest, Priority,
+        },
     },
     event_linked_chunk::EventLinkedChunk,
 };
@@ -335,11 +339,12 @@ pub struct RoomReadReceiptEventFilter<'cache> {
 
 impl<'cache> RoomReadReceiptEventFilter<'cache> {
     /// Construct a new [`RoomReadReceiptEventFilter`] for the events of the
-    /// in-memory linked chunk.
+    /// in-memory linked chunk, plus the given `unloaded_events`.
     pub async fn new(
         room_event_cache_state: &'cache super::room::RoomEventCacheState,
         state_store: &'cache DynStateStore,
         store: &EventCacheStoreLockGuard,
+        unloaded_events: &[TimelineEvent],
     ) -> Self {
         let room_id = &*room_event_cache_state.room_id;
         let user_id = &room_event_cache_state.own_user_id;
@@ -349,7 +354,7 @@ impl<'cache> RoomReadReceiptEventFilter<'cache> {
         let mut unplaced_own_events = HashSet::new();
 
         if with_threading_support {
-            let events = || linked_chunk.events().map(|(_pos, event)| event);
+            let events = || linked_chunk.events().map(|(_pos, event)| event).chain(unloaded_events);
 
             thread_roots.extend(events().filter_map(|event| {
                 Some((event.event_id()?.to_owned(), extract_thread_root(event.raw())?))
@@ -785,6 +790,213 @@ fn chunks_after<'a>(
             events.iter().all(|event| event.event_id() != Some(event_id))
         }
     })
+}
+
+/// Keep track of the gap that may hide mentions in a room's threads, and get
+/// whether it still has to be filled.
+///
+/// Nothing else might fill it, since the user may have read the main timeline
+/// past it, e.g. on another device.
+pub(super) fn update_thread_mentions_gap(
+    linked_chunk: &EventLinkedChunk,
+    read_receipts: &mut ReadReceipts,
+) -> bool {
+    let gap = &mut read_receipts.thread_mentions_gap;
+
+    // Remember the last event before it, since the gap itself isn't loaded
+    // anymore after this sync, or when the client gets restarted.
+    if gap.is_none() {
+        *gap =
+            linked_chunk.rchunks().skip_while(|chunk| !chunk.is_gap()).find_map(
+                |chunk| match chunk.content() {
+                    ChunkContent::Gap(_) => None,
+                    ChunkContent::Items(events) => events.last()?.event_id().map(ToOwned::to_owned),
+                },
+            );
+    }
+
+    if let Some(event_id) = &*gap {
+        let is_filled =
+            linked_chunk.find_event(event_id).is_some() && !has_gap_after(linked_chunk, event_id);
+        // Give up if one back-pagination can't load that much.
+        let is_too_big = chunks_after(linked_chunk, event_id).count() > READ_RECEIPT_MAX_BATCHES;
+
+        if is_filled || is_too_big {
+            *gap = None;
+        }
+    }
+
+    gap.is_some()
+}
+
+/// Update the unread mentions in a room's threads, which the room's counts
+/// leave out.
+///
+/// They are remembered instead of recounted, since the user may read a thread
+/// long after its events were unloaded from the in-memory linked chunk.
+///
+/// `unloaded_events` are stored events to go through as well, and
+/// `prev_latest_active` is the room's latest active receipt from before this
+/// update.
+pub(super) async fn update_thread_mentions(
+    user_id: &UserId,
+    linked_chunk: &EventLinkedChunk,
+    unloaded_events: &[TimelineEvent],
+    event_filter: &RoomReadReceiptEventFilter<'_>,
+    store: &EventCacheStoreLockGuard,
+    prev_latest_active: Option<&EventId>,
+    read_receipts: &mut ReadReceipts,
+) -> Result<()> {
+    let ReadReceipts {
+        thread_mentions: mentions, thread_mentions_since: since, latest_active, ..
+    } = read_receipts;
+    let latest_active = latest_active.as_ref().map(|receipt| &*receipt.event_id);
+
+    if since.is_none()
+        && let Some(event_id) = prev_latest_active.or(latest_active)
+        && let Some(event) = store.find_event(event_filter.room_id, event_id).await?
+    {
+        *since = event.timestamp();
+    }
+
+    // Go through all the events, and not just the new ones, since an event may
+    // get loaded or decrypted long after newer ones were read.
+    let mut is_unread_in_room = true;
+    let mut loaded_mentions = HashMap::new();
+
+    for event in linked_chunk.revents().map(|(_pos, event)| event).chain(unloaded_events) {
+        let Some(event_id) = event.event_id() else { continue };
+
+        is_unread_in_room &= latest_active != Some(event_id);
+
+        if !is_mention(event) {
+            continue;
+        }
+
+        if let Some(thread_root) = event_filter.thread_root(event) {
+            loaded_mentions.insert(event_id, event);
+
+            if since.is_none_or(|since| event.timestamp() >= Some(since))
+                && !mentions.iter().any(|mention| mention.event_id == event_id)
+            {
+                mentions.push(UnreadThreadMention { event_id: event_id.to_owned(), thread_root });
+            }
+        } else if is_unread_in_room {
+            // The room itself counts an edit whose thread isn't known
+            // (anymore), e.g. since the edited event was redacted, so don't
+            // count it twice.
+            mentions.retain(|mention| mention.event_id != event_id);
+        }
+    }
+
+    if mentions.is_empty() {
+        return Ok(());
+    }
+
+    // Unthreaded receipts cover all threads, while the others only cover their
+    // own. The user's latest event in a thread is an implicit receipt.
+    let mut thread_roots =
+        mentions.iter().map(|mention| mention.thread_root.clone()).collect::<HashSet<_>>();
+    let mut receipts = Vec::new();
+
+    for receipt_thread in once(ReceiptThread::Unthreaded)
+        .chain(thread_roots.iter().cloned().map(ReceiptThread::Thread))
+    {
+        for receipt_type in ALL_RECEIPT_TYPES {
+            if let Ok(Some((event_id, receipt))) = event_filter
+                .state_store
+                .get_user_room_receipt_event(
+                    event_filter.room_id,
+                    receipt_type,
+                    &receipt_thread,
+                    user_id,
+                )
+                .await
+            {
+                receipts.push((receipt_thread.clone(), event_id, receipt.ts));
+            }
+        }
+    }
+
+    for (_pos, event) in linked_chunk.revents() {
+        if is_implicit_read_receipt(event, user_id)
+            && let Some(event_id) = event.event_id()
+            && let Some(thread_root) = event_filter.thread_root(event)
+            && thread_roots.remove(&thread_root)
+        {
+            receipts.push((
+                ReceiptThread::Thread(thread_root),
+                event_id.to_owned(),
+                event.timestamp(),
+            ));
+        }
+    }
+
+    // This gives the order of any stored event, even if it isn't loaded.
+    let event_ids = mentions
+        .iter()
+        .map(|mention| &mention.event_id)
+        .chain(receipts.iter().map(|(_thread, event_id, _ts)| event_id))
+        .cloned()
+        .collect();
+    let event_orders = store
+        .filter_duplicated_events(LinkedChunkId::Room(event_filter.room_id), event_ids)
+        .await?
+        .into_iter()
+        .filter_map(|(event_id, pos)| Some((event_id, linked_chunk.event_order(pos)?)))
+        .collect::<HashMap<_, _>>();
+
+    let mut unread_mentions = Vec::new();
+
+    for mention in mentions.iter() {
+        let stored_event;
+        let event = if let Some(event) = loaded_mentions.get(&*mention.event_id) {
+            *event
+        } else if let Some(event) =
+            store.find_event(event_filter.room_id, &mention.event_id).await?
+        {
+            stored_event = event;
+            &stored_event
+        } else {
+            // The event is missing once the cache was cleared.
+            continue;
+        };
+
+        let is_read = receipts.iter().any(|(receipt_thread, event_id, ts)| {
+            let is_covering_thread = match receipt_thread {
+                ReceiptThread::Thread(thread_root) => *thread_root == mention.thread_root,
+                _ => true,
+            };
+
+            is_covering_thread
+                && match (event_orders.get(event_id), event_orders.get(&mention.event_id)) {
+                    (Some(receipt_order), Some(mention_order)) => receipt_order >= mention_order,
+                    // We don't have the receipt's event, e.g. because it's in a
+                    // gap, so all we can go by is when it was sent.
+                    _ => ts.zip(event.timestamp()).is_some_and(|(ts, sent_ts)| ts >= sent_ts),
+                }
+        });
+
+        if is_read || is_redacted(event.raw()) {
+            continue;
+        }
+
+        // If the mention was added by an edit, the edited event may be
+        // redacted.
+        if let Some((RelationType::Replacement, edited_event_id)) = extract_relation(event.raw())
+            && let Some(edited_event) =
+                store.find_event(event_filter.room_id, &edited_event_id).await?
+            && is_redacted(edited_event.raw())
+        {
+            continue;
+        }
+
+        unread_mentions.push(mention.clone());
+    }
+
+    *mentions = unread_mentions;
+
+    Ok(())
 }
 
 /// Does the event mention the user, going by its push actions?
