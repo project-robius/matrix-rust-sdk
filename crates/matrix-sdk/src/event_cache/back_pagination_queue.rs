@@ -41,7 +41,10 @@ use std::{
     collections::{BinaryHeap, HashMap},
     num::NonZeroUsize,
     ops::ControlFlow,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+    },
 };
 
 use matrix_sdk_base::{RoomState, locks::Mutex, task_monitor::TaskMonitor};
@@ -87,6 +90,10 @@ pub(crate) struct BackPaginationRequest {
     pub room_id: OwnedRoomId,
     /// Scheduling priority.
     pub priority: Priority,
+    /// If set, the request only runs while this is true. Unlike `stop`, it's
+    /// also checked before the first pagination, since a sync may bring the
+    /// missing events while the request is queued.
+    pub is_needed: Option<Arc<AtomicBool>>,
     /// When to stop.
     pub stop: StopCondition,
     /// Number of events to request per pagination.
@@ -632,6 +639,12 @@ async fn run_request(
             break BackPaginationStopReason::Cancelled;
         }
 
+        if let Some(is_needed) = &request.is_needed
+            && !is_needed.load(AtomicOrdering::Relaxed)
+        {
+            break BackPaginationStopReason::StopConditionMet;
+        }
+
         let outcome = match pagination.run_backwards_once(request.batch_size).await {
             Ok(outcome) => outcome,
             Err(err) => {
@@ -707,6 +720,7 @@ mod tests {
             request: BackPaginationRequest {
                 room_id: room_id.into(),
                 priority,
+                is_needed: None,
                 // Scheduling tests never evaluate the stop condition.
                 stop: Box::new(|_| ControlFlow::Continue(())),
                 batch_size: 10,
@@ -912,6 +926,7 @@ mod tests {
         let request = BackPaginationRequest {
             room_id: TestRoom::Default.into(),
             priority: Priority::Low,
+            is_needed: None,
             stop: Box::new({
                 let paginations = paginations.clone();
                 move |_| {

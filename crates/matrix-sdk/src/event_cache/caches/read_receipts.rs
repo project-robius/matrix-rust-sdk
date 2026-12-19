@@ -103,10 +103,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     iter::once,
     ops::{ControlFlow, Deref, DerefMut},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::AtomicBool},
 };
 
 use matrix_sdk_base::{
@@ -170,13 +167,8 @@ pub(super) fn paginate_for_read_receipt(
     let request = BackPaginationRequest {
         room_id: room_id.to_owned(),
         priority: Priority::Normal,
-        stop: Box::new(move |_| {
-            if needs_older_events.load(Ordering::Relaxed) {
-                ControlFlow::Continue(())
-            } else {
-                ControlFlow::Break(())
-            }
-        }),
+        is_needed: Some(needs_older_events),
+        stop: Box::new(|_| ControlFlow::Continue(())),
         batch_size: BATCH_SIZE,
         // A receipt target that never surfaces mustn't reload the whole stored
         // history in memory.

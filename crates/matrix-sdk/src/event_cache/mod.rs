@@ -967,6 +967,7 @@ mod tests {
                     let request = BackPaginationRequest {
                         room_id: TestRoom::Default.into(),
                         priority: Priority::Normal,
+                        is_needed: None,
                         stop: Box::new(|_| ControlFlow::Continue(())),
                         batch_size: 10,
                         limit: BackPaginationLimit::Unbounded,

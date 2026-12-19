@@ -265,6 +265,7 @@ fn enqueue(
     queue.enqueue(BackPaginationRequest {
         room_id,
         priority: Priority::Low,
+        is_needed: None,
         stop: Box::new(stop_when_older_than(max_age)),
         batch_size: BATCH_SIZE,
         limit: BackPaginationLimit::NetworkOnly(SEARCH_MAX_BATCHES_PER_ROOM),

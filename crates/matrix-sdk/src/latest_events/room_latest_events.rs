@@ -329,6 +329,7 @@ impl RoomLatestEventsWriteGuard {
         match queue.enqueue(BackPaginationRequest {
             room_id: room.room_id().to_owned(),
             priority: back_pagination_queue::Priority::High,
+            is_needed: None,
             stop: Box::new(stop),
             batch_size: back_pagination_queue::BATCH_SIZE,
             limit: back_pagination_queue::BackPaginationLimit::Unbounded,
