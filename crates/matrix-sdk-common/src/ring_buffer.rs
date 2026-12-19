@@ -87,7 +87,8 @@ impl<T> RingBuffer<T> {
     /// Appends an element to the back of the ring buffer, dropping elements
     /// from the front if it is full.
     pub fn push(&mut self, value: T) {
-        if self.inner.len() == self.inner.capacity() {
+        // Cloning the inner `VecDeque` doesn't keep its capacity.
+        if self.inner.len() >= self.capacity.get() {
             self.inner.pop_front();
         }
 
@@ -134,7 +135,7 @@ impl<T> RingBuffer<T> {
 
     /// Returns the total number of elements the `RingBuffer` can hold.
     pub fn capacity(&self) -> usize {
-        self.inner.capacity()
+        self.capacity.get()
     }
 
     /// Retains only the elements specified by the predicate.
