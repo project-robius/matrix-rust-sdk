@@ -295,8 +295,9 @@ impl RoomEventCache {
         self.inner.state.write().await?.update_read_receipts(None, &[]).await
     }
 
-    /// Stop counting the given events as unread mentions, since the user has
-    /// seen them, although no read receipt covers them.
+    /// Stop counting the mentions in the given events as unread, including the
+    /// ones that later edits add to them, since the user has seen them,
+    /// although no read receipt covers them.
     ///
     /// That's the case for an edit that adds a mention to an earlier event: a
     /// receipt on that event doesn't cover the edit, which comes later, and a
@@ -310,7 +311,7 @@ impl RoomEventCache {
         let mut has_new = false;
 
         for event_id in event_ids {
-            if !read_receipts.is_seen_mention(&event_id) {
+            if !read_receipts.has_seen_mentions_in(&event_id) {
                 read_receipts.seen_mentions.push(event_id);
                 has_new = true;
             }

@@ -82,11 +82,11 @@ pub struct ReadReceipts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_mentions_gap: Option<OwnedEventId>,
 
-    /// Mentions that the user has seen although no read receipt covers them,
-    /// which the counts and lists above leave out.
+    /// Events whose mentions the user has seen, although no read receipt
+    /// covers them, which the counts and lists above leave out.
     ///
-    /// For instance, a receipt on an event doesn't cover a later edit that
-    /// adds a mention to it. Only the latest ones are kept.
+    /// This includes the mentions that later edits add to these events, which
+    /// a receipt on an event doesn't cover. Only the latest ones are kept.
     #[serde(
         default = "new_seen_mentions_ring_buffer",
         skip_serializing_if = "RingBuffer::is_empty"
@@ -127,9 +127,9 @@ impl Default for ReadReceipts {
 }
 
 impl ReadReceipts {
-    /// Whether the user has seen the given mention, although no read receipt
-    /// covers it.
-    pub fn is_seen_mention(&self, event_id: &EventId) -> bool {
+    /// Whether the user has seen the mentions in the given event, although no
+    /// read receipt covers it (see [`Self::seen_mentions`]).
+    pub fn has_seen_mentions_in(&self, event_id: &EventId) -> bool {
         self.seen_mentions.iter().any(|seen| seen == event_id)
     }
 }
@@ -141,7 +141,7 @@ fn new_nonempty_ring_buffer() -> RingBuffer<OwnedEventId> {
 }
 
 fn new_seen_mentions_ring_buffer() -> RingBuffer<OwnedEventId> {
-    // Edits that add a mention are rare. SAFETY: `unwrap` is safe because 32
-    // is not zero.
+    // Edits that add a mention to an earlier event are rare. SAFETY: `unwrap`
+    // is safe because 32 is not zero.
     RingBuffer::new(NonZeroUsize::new(32).unwrap())
 }
