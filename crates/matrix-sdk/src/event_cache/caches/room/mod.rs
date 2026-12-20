@@ -20,6 +20,7 @@ use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use eyeball::SharedObservable;
 use matrix_sdk_base::{
+    RoomInfoNotableUpdateReasons,
     deserialized_responses::{AmbiguityChange, ThreadSummary},
     event_cache::Event,
     sync::Timeline,
@@ -292,6 +293,45 @@ impl RoomEventCache {
     /// its threads.
     pub(super) async fn update_read_receipts(&self) -> Result<()> {
         self.inner.state.write().await?.update_read_receipts(None, &[]).await
+    }
+
+    /// Stop counting the given events as unread mentions, since the user has
+    /// seen them, although no read receipt covers them.
+    ///
+    /// That's the case for an edit that adds a mention to an earlier event: a
+    /// receipt on that event doesn't cover the edit, which comes later, and a
+    /// receipt on the edit would cover all the events in between as well.
+    #[instrument(skip_all, fields(room_id = %self.room_id()))]
+    pub async fn mark_mentions_as_seen(&self, event_ids: Vec<OwnedEventId>) -> Result<()> {
+        let mut state = self.inner.state.write().await?;
+        let Some(room) = self.inner.weak_room.get() else { return Ok(()) };
+
+        let mut read_receipts = room.read_receipts();
+        let mut has_new = false;
+
+        for event_id in event_ids {
+            if !read_receipts.is_seen_mention(&event_id) {
+                read_receipts.seen_mentions.push(event_id);
+                has_new = true;
+            }
+        }
+
+        if !has_new {
+            return Ok(());
+        }
+
+        // The counts get updated below.
+        if let Err(err) = room
+            .update_and_save_room_info(|mut room_info| {
+                room_info.set_read_receipts(read_receipts);
+                (room_info, RoomInfoNotableUpdateReasons::empty())
+            })
+            .await
+        {
+            warn!("Failed to save the seen mentions: {err}");
+        }
+
+        state.update_read_receipts(None, &[]).await
     }
 
     /// Recount the room's unread events if its stored counts are from before

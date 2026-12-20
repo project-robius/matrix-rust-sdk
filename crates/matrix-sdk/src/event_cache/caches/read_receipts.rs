@@ -222,6 +222,10 @@ impl ReadReceiptsExt for ReadReceipts {
             return;
         }
 
+        if event.event_id().is_some_and(|event_id| self.is_seen_mention(event_id)) {
+            return;
+        }
+
         let mut has_notify = false;
         let mut has_mention = false;
 
@@ -844,7 +848,11 @@ pub(super) async fn update_thread_mentions(
     read_receipts: &mut ReadReceipts,
 ) -> Result<()> {
     let ReadReceipts {
-        thread_mentions: mentions, thread_mentions_since: since, latest_active, ..
+        thread_mentions: mentions,
+        thread_mentions_since: since,
+        seen_mentions,
+        latest_active,
+        ..
     } = read_receipts;
     let latest_active = latest_active.as_ref().map(|receipt| &*receipt.event_id);
 
@@ -973,7 +981,10 @@ pub(super) async fn update_thread_mentions(
                 }
         });
 
-        if is_read || is_redacted(event.raw()) {
+        if is_read
+            || is_redacted(event.raw())
+            || seen_mentions.iter().any(|seen| *seen == mention.event_id)
+        {
             continue;
         }
 

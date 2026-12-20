@@ -1680,6 +1680,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
             thread_mentions,
             thread_mentions_since,
             thread_mentions_gap,
+            seen_mentions,
             latest_active,
             pending,
         } = read_receipts;
@@ -1690,6 +1691,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         assert!(thread_mentions.is_empty());
         assert!(thread_mentions_since.is_none());
         assert!(thread_mentions_gap.is_none());
+        assert!(seen_mentions.is_empty());
         assert!(latest_active.is_none());
         assert!(pending.is_empty());
 
@@ -1708,6 +1710,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
             thread_mentions,
             thread_mentions_since,
             thread_mentions_gap,
+            seen_mentions,
             latest_active,
             pending,
         } = read_receipts;
@@ -1718,6 +1721,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         assert!(thread_mentions.is_empty());
         assert!(thread_mentions_since.is_none());
         assert!(thread_mentions_gap.is_none());
+        assert!(seen_mentions.is_empty());
         assert!(latest_active.is_none());
         assert!(pending.is_empty());
 
@@ -1739,6 +1743,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
             thread_mentions,
             thread_mentions_since,
             thread_mentions_gap,
+            seen_mentions,
             latest_active,
             pending,
         } = read_receipts;
@@ -1749,6 +1754,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         assert!(thread_mentions.is_empty());
         assert!(thread_mentions_since.is_none());
         assert!(thread_mentions_gap.is_none());
+        assert!(seen_mentions.is_empty());
         assert!(latest_active.is_none());
         assert!(pending.is_empty());
     }

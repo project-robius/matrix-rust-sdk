@@ -24,7 +24,7 @@
 use std::num::NonZeroUsize;
 
 use matrix_sdk_common::ring_buffer::RingBuffer;
-use ruma::{MilliSecondsSinceUnixEpoch, OwnedEventId};
+use ruma::{EventId, MilliSecondsSinceUnixEpoch, OwnedEventId};
 use serde::{Deserialize, Serialize};
 
 /// The latest read receipt known for a room.
@@ -82,6 +82,17 @@ pub struct ReadReceipts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_mentions_gap: Option<OwnedEventId>,
 
+    /// Mentions that the user has seen although no read receipt covers them,
+    /// which the counts and lists above leave out.
+    ///
+    /// For instance, a receipt on an event doesn't cover a later edit that
+    /// adds a mention to it. Only the latest ones are kept.
+    #[serde(
+        default = "new_seen_mentions_ring_buffer",
+        skip_serializing_if = "RingBuffer::is_empty"
+    )]
+    pub seen_mentions: RingBuffer<OwnedEventId>,
+
     /// The latest read receipt (main-threaded or unthreaded) known for the
     /// room.
     pub latest_active: Option<LatestReadReceipt>,
@@ -108,9 +119,18 @@ impl Default for ReadReceipts {
             thread_mentions: Default::default(),
             thread_mentions_since: Default::default(),
             thread_mentions_gap: Default::default(),
+            seen_mentions: new_seen_mentions_ring_buffer(),
             latest_active: Default::default(),
             pending: new_nonempty_ring_buffer(),
         }
+    }
+}
+
+impl ReadReceipts {
+    /// Whether the user has seen the given mention, although no read receipt
+    /// covers it.
+    pub fn is_seen_mention(&self, event_id: &EventId) -> bool {
+        self.seen_mentions.iter().any(|seen| seen == event_id)
     }
 }
 
@@ -118,4 +138,10 @@ fn new_nonempty_ring_buffer() -> RingBuffer<OwnedEventId> {
     // 10 pending read receipts per room should be enough for everyone. SAFETY:
     // `unwrap` is safe because 10 is not zero.
     RingBuffer::new(NonZeroUsize::new(10).unwrap())
+}
+
+fn new_seen_mentions_ring_buffer() -> RingBuffer<OwnedEventId> {
+    // Edits that add a mention are rare. SAFETY: `unwrap` is safe because 32
+    // is not zero.
+    RingBuffer::new(NonZeroUsize::new(32).unwrap())
 }
