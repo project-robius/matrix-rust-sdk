@@ -1676,6 +1676,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
             num_unread,
             num_notifications,
             num_mentions,
+            mentions,
             thread_mentions,
             thread_mentions_since,
             thread_mentions_gap,
@@ -1685,6 +1686,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         assert_eq!(num_unread, 0);
         assert_eq!(num_notifications, 0);
         assert_eq!(num_mentions, 0);
+        assert!(mentions.is_empty());
         assert!(thread_mentions.is_empty());
         assert!(thread_mentions_since.is_none());
         assert!(thread_mentions_gap.is_none());
@@ -1702,6 +1704,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
             num_unread,
             num_notifications,
             num_mentions,
+            mentions,
             thread_mentions,
             thread_mentions_since,
             thread_mentions_gap,
@@ -1711,6 +1714,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         assert_eq!(*num_unread, 0);
         assert_eq!(*num_notifications, 0);
         assert_eq!(*num_mentions, 0);
+        assert!(mentions.is_empty());
         assert!(thread_mentions.is_empty());
         assert!(thread_mentions_since.is_none());
         assert!(thread_mentions_gap.is_none());
@@ -1731,6 +1735,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
             num_unread,
             num_notifications,
             num_mentions,
+            mentions,
             thread_mentions,
             thread_mentions_since,
             thread_mentions_gap,
@@ -1740,6 +1745,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         assert_eq!(num_unread, 1);
         assert_eq!(num_notifications, 2);
         assert_eq!(num_mentions, 0);
+        assert!(mentions.is_empty());
         assert!(thread_mentions.is_empty());
         assert!(thread_mentions_since.is_none());
         assert!(thread_mentions_gap.is_none());

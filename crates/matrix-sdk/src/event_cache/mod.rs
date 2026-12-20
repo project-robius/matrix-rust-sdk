@@ -865,10 +865,14 @@ impl EventCacheInner {
 
                 by_room_guard.insert(room_id.to_owned(), caches);
 
-                Ok(OwnedRwLockWriteGuard::try_downgrade_map(by_room_guard, |by_room| {
+                let caches = OwnedRwLockWriteGuard::try_downgrade_map(by_room_guard, |by_room| {
                     by_room.get(room_id)
                 })
-                .expect("`Caches` has just been inserted"))
+                .expect("`Caches` has just been inserted");
+
+                caches.room().list_missing_mentions().await;
+
+                Ok(caches)
             }
         }
     }

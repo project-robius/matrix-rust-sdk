@@ -102,6 +102,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     iter::once,
+    mem::take,
     ops::{ControlFlow, Deref, DerefMut},
     sync::{Arc, atomic::AtomicBool},
 };
@@ -235,6 +236,7 @@ impl ReadReceiptsExt for ReadReceipts {
             }
             if !has_mention && action.is_highlight() {
                 self.num_mentions += 1;
+                self.mentions.extend(event.event_id().map(ToOwned::to_owned));
                 has_mention = true;
             }
         }
@@ -245,6 +247,7 @@ impl ReadReceiptsExt for ReadReceipts {
         self.num_unread = 0;
         self.num_notifications = 0;
         self.num_mentions = 0;
+        self.mentions.clear();
     }
 
     /// Try to find the event to which the receipt attaches to, and if found,
@@ -260,8 +263,8 @@ impl ReadReceiptsExt for ReadReceipts {
         events: impl Iterator<Item = &'a TimelineEvent>,
     ) -> bool {
         // Keep the previous counts, in case the receipt event isn't found.
-        let (num_unread, num_notifications, num_mentions) =
-            (self.num_unread, self.num_notifications, self.num_mentions);
+        let (num_unread, num_notifications, num_mentions, mentions) =
+            (self.num_unread, self.num_notifications, self.num_mentions, take(&mut self.mentions));
 
         self.reset();
 
@@ -283,6 +286,7 @@ impl ReadReceiptsExt for ReadReceipts {
         self.num_unread = num_unread;
         self.num_notifications = num_notifications;
         self.num_mentions = num_mentions;
+        self.mentions = mentions;
 
         false
     }
@@ -752,7 +756,7 @@ where
     read_receipts.reset();
 
     for event in linked_chunk
-        .events()
+        .revents()
         .filter_map(|(_pos, event)| event_filter.filter(event).then_some(event))
     {
         read_receipts.process_event(event, user_id);

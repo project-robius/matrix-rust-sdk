@@ -294,6 +294,22 @@ impl RoomEventCache {
         self.inner.state.write().await?.update_read_receipts(None, &[]).await
     }
 
+    /// Recount the room's unread events if its stored counts are from before
+    /// [`ReadReceipts::mentions`] existed, to find the mentions they count.
+    ///
+    /// [`ReadReceipts::mentions`]: matrix_sdk_base::read_receipts::ReadReceipts::mentions
+    #[instrument(skip_all, fields(room_id = %self.room_id()))]
+    pub(in super::super) async fn list_missing_mentions(&self) {
+        let is_list_missing = self.inner.weak_room.get().is_some_and(|room| {
+            let read_receipts = room.read_receipts();
+            read_receipts.num_mentions > 0 && read_receipts.mentions.is_empty()
+        });
+
+        if is_list_missing && let Err(err) = self.update_read_receipts().await {
+            warn!("Failed to recount the unread events: {err}");
+        }
+    }
+
     /// Handle an update from a left room.
     #[instrument(skip_all, fields(room_id = %self.room_id()))]
     pub(super) async fn handle_left_room_update(

@@ -58,6 +58,12 @@ pub struct ReadReceipts {
     /// mentions)
     pub num_mentions: u64,
 
+    /// The events that [`Self::num_mentions`] counts, from newest to oldest.
+    ///
+    /// An edit that added a mention is in here itself, not the event it edits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<OwnedEventId>,
+
     /// The unread mentions in the room's threads, in no particular order, if
     /// thread support is enabled. The counts above don't include them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -98,6 +104,7 @@ impl Default for ReadReceipts {
             num_unread: Default::default(),
             num_notifications: Default::default(),
             num_mentions: Default::default(),
+            mentions: Default::default(),
             thread_mentions: Default::default(),
             thread_mentions_since: Default::default(),
             thread_mentions_gap: Default::default(),
