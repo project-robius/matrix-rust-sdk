@@ -892,12 +892,26 @@ impl<P: RoomDataProvider> TimelineController<P> {
                 self.room_data_provider.load_fully_read_marker().await
             {
                 state.handle_fully_read_marker(fully_read_event_id);
-            } else if let Some(latest_receipt_event_id) = state
-                .latest_user_read_receipt_timeline_event_id(self.room_data_provider.own_user_id())
-            {
+            } else {
                 // Fall back to read receipt if no fully read marker exists.
-                debug!("no `m.fully_read` marker found, falling back to read receipt");
-                state.handle_fully_read_marker(latest_receipt_event_id);
+                let receipt_thread = match self.focus.receipt_thread() {
+                    // An unthreaded receipt covers the main thread too.
+                    ReceiptThread::Main => ReceiptThread::Unthreaded,
+                    receipt_thread => receipt_thread,
+                };
+                let latest_receipt = state
+                    .latest_user_read_receipt(
+                        self.room_data_provider.own_user_id(),
+                        receipt_thread,
+                        &self.room_data_provider,
+                        read_receipts::ImplicitReadReceipts::Exclude,
+                    )
+                    .await;
+
+                if let Some((latest_receipt_event_id, _)) = latest_receipt {
+                    debug!("no `m.fully_read` marker found, falling back to read receipt");
+                    state.handle_fully_read_marker(latest_receipt_event_id);
+                }
             }
         }
     }
