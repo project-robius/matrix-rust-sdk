@@ -43,6 +43,19 @@ pub struct UnreadThreadMention {
 
     /// The id of the root event of its thread.
     pub thread_root: OwnedEventId,
+
+    /// The id of the event that it edits, if it's an edit that added the
+    /// mention. An event and its edits count as one mention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_event_id: Option<OwnedEventId>,
+}
+
+impl UnreadThreadMention {
+    /// The id of the event that this mention counts for: the event that it
+    /// edits, or else itself.
+    pub fn counted_event_id(&self) -> &EventId {
+        self.edited_event_id.as_deref().unwrap_or(&self.event_id)
+    }
 }
 
 /// Public data about read receipts collected during processing of that room.
@@ -66,6 +79,9 @@ pub struct ReadReceipts {
 
     /// The unread mentions in the room's threads, in no particular order, if
     /// thread support is enabled. The counts above don't include them.
+    ///
+    /// An event and its edits can be in here more than once, but count once
+    /// (see [`UnreadThreadMention::counted_event_id`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub thread_mentions: Vec<UnreadThreadMention>,
 

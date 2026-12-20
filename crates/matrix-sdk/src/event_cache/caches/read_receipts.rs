@@ -100,7 +100,7 @@
 //! [`ThreadEventCache`]: super::thread::ThreadEventCache
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeMap, HashMap, HashSet},
     iter::once,
     mem::take,
     ops::{ControlFlow, Deref, DerefMut},
@@ -188,7 +188,7 @@ trait ReadReceiptsExt {
     /// Update the [`ReadReceipts`] unread counts according to the new event.
     #[cfg(test)]
     fn process_event(&mut self, event: &TimelineEvent, user_id: &UserId) {
-        self.process_event_once(event, user_id, &mut HashSet::new());
+        self.process_event_once(event, user_id, &mut Counted::default());
     }
 
     /// Update the [`ReadReceipts`] unread counts according to the new event.
@@ -199,7 +199,7 @@ trait ReadReceiptsExt {
         &mut self,
         event: &TimelineEvent,
         user_id: &UserId,
-        counted: &mut HashSet<OwnedEventId>,
+        counted: &mut Counted,
     );
 
     fn reset(&mut self);
@@ -223,7 +223,7 @@ impl ReadReceiptsExt for ReadReceipts {
         &mut self,
         event: &TimelineEvent,
         user_id: &UserId,
-        counted: &mut HashSet<OwnedEventId>,
+        counted: &mut Counted,
     ) {
         if marks_as_unread(event.raw(), user_id) {
             self.num_unread += 1;
@@ -252,17 +252,16 @@ impl ReadReceiptsExt for ReadReceipts {
         }
 
         // Each edit that adds a mention highlights, but it's still one message.
-        if let Some(counted_event_id) = counted_event_id(event)
-            && !counted.insert(counted_event_id)
-        {
-            return;
-        }
+        let counted_event_id = counted_event_id(event);
+        let is_first = |counted: &mut HashSet<OwnedEventId>| {
+            counted_event_id.as_ref().is_none_or(|event_id| counted.insert(event_id.clone()))
+        };
 
-        if has_notify {
+        if has_notify && is_first(&mut counted.notifications) {
             self.num_notifications += 1;
         }
 
-        if has_mention {
+        if has_mention && is_first(&mut counted.mentions) {
             self.num_mentions += 1;
             self.mentions.extend(event.event_id().map(ToOwned::to_owned));
         }
@@ -294,7 +293,7 @@ impl ReadReceiptsExt for ReadReceipts {
 
         self.reset();
 
-        let mut counted = HashSet::new();
+        let mut counted = Counted::default();
 
         for event in events {
             // Sliding sync sometimes sends the same event multiple times, so it
@@ -318,6 +317,14 @@ impl ReadReceiptsExt for ReadReceipts {
 
         false
     }
+}
+
+/// The events that were counted already as notifications and as mentions,
+/// which their edits don't count again.
+#[derive(Default)]
+struct Counted {
+    notifications: HashSet<OwnedEventId>,
+    mentions: HashSet<OwnedEventId>,
 }
 
 /// A trait to filter events from a [`LinkedChunk`] that will be consumed by
@@ -783,7 +790,7 @@ where
     // events. Reset the number of unreads, and recount them all.
     read_receipts.reset();
 
-    let mut counted = HashSet::new();
+    let mut counted = Counted::default();
 
     for event in linked_chunk
         .revents()
@@ -909,7 +916,11 @@ pub(super) async fn update_thread_mentions(
             if since.is_none_or(|since| event.timestamp() >= Some(since))
                 && !mentions.iter().any(|mention| mention.event_id == event_id)
             {
-                mentions.push(UnreadThreadMention { event_id: event_id.to_owned(), thread_root });
+                mentions.push(UnreadThreadMention {
+                    event_id: event_id.to_owned(),
+                    thread_root,
+                    edited_event_id: edited_event_id(event),
+                });
             }
         } else if is_unread_in_room {
             // The room itself counts an edit whose thread isn't known
@@ -976,9 +987,7 @@ pub(super) async fn update_thread_mentions(
         .filter_map(|(event_id, pos)| Some((event_id, linked_chunk.event_order(pos)?)))
         .collect::<HashMap<_, _>>();
 
-    // A message and its edits count once, as the newest of them: a receipt that
-    // covers that one covers the others too.
-    let mut newest_unread_mentions: HashMap<_, (_, UnreadThreadMention)> = HashMap::new();
+    let mut unread_mentions = Vec::new();
 
     for mention in mentions.iter() {
         let stored_event;
@@ -1023,18 +1032,14 @@ pub(super) async fn update_thread_mentions(
             continue;
         }
 
-        let Some(counted_event_id) = counted_event_id(event) else { continue };
-        let rank = (event_orders.get(&mention.event_id).copied(), event.timestamp());
-
-        match newest_unread_mentions.entry(counted_event_id) {
-            Entry::Occupied(entry) if entry.get().0 >= rank => {}
-            entry => {
-                entry.insert_entry((rank, mention.clone()));
-            }
-        }
+        // Mentions that older versions stored don't have the edited event yet.
+        unread_mentions.push(UnreadThreadMention {
+            edited_event_id: edited_event_id(event),
+            ..mention.clone()
+        });
     }
 
-    *mentions = newest_unread_mentions.into_values().map(|(_rank, mention)| mention).collect();
+    *mentions = unread_mentions;
 
     Ok(())
 }
@@ -1056,9 +1061,14 @@ fn has_seen_mentions(seen_mentions: &RingBuffer<OwnedEventId>, event: &TimelineE
 /// The event that the given one counts for in unread counts: the event that it
 /// edits if it's an edit, or else itself.
 fn counted_event_id(event: &TimelineEvent) -> Option<OwnedEventId> {
+    edited_event_id(event).or_else(|| event.event_id().map(ToOwned::to_owned))
+}
+
+/// The event that the given one edits, if it's an edit.
+fn edited_event_id(event: &TimelineEvent) -> Option<OwnedEventId> {
     match extract_relation(event.raw()) {
         Some((RelationType::Replacement, edited_event_id)) => Some(edited_event_id),
-        _ => event.event_id().map(ToOwned::to_owned),
+        _ => None,
     }
 }
 

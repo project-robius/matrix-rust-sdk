@@ -74,7 +74,7 @@ use crate::{
     DmRoomDefinition, Error, StateStore,
     deserialized_responses::MemberEvent,
     notification_settings::RoomNotificationMode,
-    read_receipts::ReadReceipts,
+    read_receipts::{ReadReceipts, UnreadThreadMention},
     store::{Result as StoreResult, SaveLockedStateStore, StateStoreExt},
     sync::UnreadNotificationsCount,
 };
@@ -239,7 +239,10 @@ impl Room {
     /// client-side), which [`Self::num_unread_mentions`] leaves out if thread
     /// support is enabled.
     pub fn num_unread_thread_mentions(&self) -> u64 {
-        self.info.read().read_receipts.thread_mentions.len() as u64
+        let info = self.info.read();
+        let mentions = &info.read_receipts.thread_mentions;
+        mentions.iter().map(UnreadThreadMention::counted_event_id).collect::<HashSet<_>>().len()
+            as u64
     }
 
     /// Get the detailed information about read receipts for the room.
