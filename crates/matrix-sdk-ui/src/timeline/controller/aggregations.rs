@@ -45,8 +45,8 @@ use matrix_sdk::{
     send_queue::SendHandle,
 };
 use ruma::{
-    MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedTransactionId, OwnedUserId, TransactionId,
-    UserId,
+    EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedTransactionId, OwnedUserId,
+    TransactionId, UserId,
     events::{
         AnySyncTimelineEvent, beacon_info::BeaconInfoEventContent,
         poll::unstable_start::NewUnstablePollStartEventContentWithoutRelation,
@@ -1054,12 +1054,7 @@ fn resolve_edits(
 
                 TimelineEventItemId::EventId(event_id) => {
                     if let Some(best_edit_pos) = &mut best_edit_pos {
-                        // Find the position of the timeline owning the edit:
-                        // either the bundled item owner if this was a bundled
-                        // edit, or the edit event itself.
-                        let pos = items.position_by_event_id(
-                            pending_edit.bundled_item_owner.as_ref().unwrap_or(event_id),
-                        );
+                        let pos = edit_position(items, event_id, pending_edit);
 
                         if let Some(pos) = pos {
                             // If the edit is more recent (higher index) than
@@ -1085,7 +1080,7 @@ fn resolve_edits(
                         // There wasn't any best edit yet, so record this one as
                         // being it, with its position.
                         best_edit = Some((pending_edit.clone(), false));
-                        best_edit_pos = items.position_by_event_id(event_id);
+                        best_edit_pos = edit_position(items, event_id, pending_edit);
                         trace!(?best_edit_pos, edit_id = ?a.own_id, "first best edit");
                     }
                 }
@@ -1109,6 +1104,24 @@ fn resolve_edits(
     } else {
         false
     }
+}
+
+/// Find the position of an edit in the timeline: the position of the edit
+/// event itself, or if that isn't in the timeline and this is a bundled edit,
+/// the position of the item that bundled it.
+///
+/// A bundled edit that replaced the aggregation of its own edit event must not
+/// take the position of the edited item, which comes before all of its edits:
+/// it would lose against every older edit.
+fn edit_position(
+    items: &ObservableItemsTransaction<'_>,
+    edit_event_id: &EventId,
+    pending_edit: &PendingEdit,
+) -> Option<usize> {
+    items.position_by_event_id(edit_event_id).or_else(|| {
+        let owner = pending_edit.bundled_item_owner.as_ref()?;
+        items.position_by_event_id(owner)
+    })
 }
 
 /// Apply the selected edit to the given EventTimelineItem.
