@@ -48,10 +48,27 @@ impl Room {
     /// [spec]: <https://spec.matrix.org/latest/client-server-api/#calculating-the-display-name-for-a-room>
     pub async fn display_name(&self) -> StoreResult<RoomDisplayName> {
         if let Some(name) = self.cached_display_name() {
-            Ok(name)
-        } else {
-            Ok(self.compute_display_name().await?.into_inner())
+            return Ok(name);
         }
+
+        let display_name = self.compute_display_name_without_caching().await?;
+
+        // While we were computing it, a sync may have cached a newer display
+        // name, e.g. because the room's name arrived in the meantime. Ours may
+        // be based on outdated data, so it only fills an empty cache.
+        let mut newer_display_name = None;
+
+        self.info.update_if(|info| {
+            if let Some(cached) = &info.cached_display_name {
+                newer_display_name = Some(cached.clone());
+                false
+            } else {
+                info.cached_display_name = Some(display_name.clone());
+                true
+            }
+        });
+
+        Ok(newer_display_name.unwrap_or(display_name))
     }
 
     /// Returns the cached computed display name, if available.
@@ -102,6 +119,32 @@ impl Room {
     ///
     /// [spec]: <https://spec.matrix.org/latest/client-server-api/#calculating-the-display-name-for-a-room>
     pub(crate) async fn compute_display_name(&self) -> StoreResult<UpdatedRoomDisplayName> {
+        let display_name = self.compute_display_name_without_caching().await?;
+
+        // Update the cached display name before we return the newly computed
+        // value.
+        let mut updated = false;
+
+        self.info.update_if(|info| {
+            if info.cached_display_name.as_ref() != Some(&display_name) {
+                info.cached_display_name = Some(display_name.clone());
+                updated = true;
+
+                true
+            } else {
+                false
+            }
+        });
+
+        Ok(if updated {
+            UpdatedRoomDisplayName::New(display_name)
+        } else {
+            UpdatedRoomDisplayName::Same(display_name)
+        })
+    }
+
+    /// Calculate a room's display name, without caching it.
+    async fn compute_display_name_without_caching(&self) -> StoreResult<RoomDisplayName> {
         enum DisplayNameOrSummary {
             Summary(RoomSummary),
             DisplayName(RoomDisplayName),
@@ -128,32 +171,11 @@ impl Room {
             }
         };
 
-        let display_name = match display_name_or_summary {
+        Ok(match display_name_or_summary {
             DisplayNameOrSummary::Summary(summary) => {
                 self.compute_display_name_from_summary(summary).await?
             }
             DisplayNameOrSummary::DisplayName(display_name) => display_name,
-        };
-
-        // Update the cached display name before we return the newly computed
-        // value.
-        let mut updated = false;
-
-        self.info.update_if(|info| {
-            if info.cached_display_name.as_ref() != Some(&display_name) {
-                info.cached_display_name = Some(display_name.clone());
-                updated = true;
-
-                true
-            } else {
-                false
-            }
-        });
-
-        Ok(if updated {
-            UpdatedRoomDisplayName::New(display_name)
-        } else {
-            UpdatedRoomDisplayName::Same(display_name)
         })
     }
 
