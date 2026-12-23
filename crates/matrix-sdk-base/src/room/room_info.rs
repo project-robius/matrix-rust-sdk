@@ -623,6 +623,11 @@ pub struct RoomInfo {
     /// Flag remembering if the room members are synced.
     pub(crate) members_synced: bool,
 
+    /// Flag remembering if the room members have been synced since we joined,
+    /// even if some of them might be missing by now.
+    #[serde(default, skip_serializing_if = "ruma::serde::is_default")]
+    pub(crate) members_were_synced: bool,
+
     /// The prev batch of this room we received during the last sync.
     pub(crate) last_prev_batch: Option<String>,
 
@@ -691,6 +696,7 @@ impl RoomInfo {
             notification_counts: Default::default(),
             summary: Default::default(),
             members_synced: false,
+            members_were_synced: false,
             last_prev_batch: None,
             sync_info: SyncInfo::NoState,
             encryption_state_synced: false,
@@ -731,12 +737,16 @@ impl RoomInfo {
 
     /// Set the membership RoomState of this Room
     pub fn set_state(&mut self, room_state: RoomState) {
+        if room_state != self.room_state {
+            self.members_were_synced = false;
+        }
         self.room_state = room_state;
     }
 
     /// Mark this Room as having all the members synced.
     pub fn mark_members_synced(&mut self) {
         self.members_synced = true;
+        self.members_were_synced = true;
     }
 
     /// Mark this Room as still missing member information.
@@ -747,6 +757,12 @@ impl RoomInfo {
     /// Returns whether the room members are synced.
     pub fn are_members_synced(&self) -> bool {
         self.members_synced
+    }
+
+    /// Returns true if we've had all the members at least once since we joined
+    /// the room, even if some of them might be missing by now.
+    pub fn were_members_synced(&self) -> bool {
+        self.members_synced || self.members_were_synced
     }
 
     /// Mark this Room as still missing some state information.
@@ -1577,6 +1593,7 @@ mod tests {
                 active_service_members: None,
             },
             members_synced: true,
+            members_were_synced: false,
             last_prev_batch: Some("pb".to_owned()),
             sync_info: SyncInfo::FullySynced,
             encryption_state_synced: true,

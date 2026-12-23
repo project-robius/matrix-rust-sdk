@@ -216,15 +216,16 @@ impl From<&HierarchySpaceChildEvent> for SpaceRoomChildState {
 /// Whether a room that we've joined may have more members than we know of.
 ///
 /// Right after our homeserver has joined a room on another homeserver, it only
-/// knows about us, and about up to five heroes if the room has no name. It
-/// doesn't tell us about the other members later, not even their number.
+/// knows about us, and about up to five heroes if the room has no name. It might
+/// not tell us how many others there are later, so we have to fetch the members
+/// once.
 pub(crate) fn may_have_missing_members(room: &Room) -> bool {
     let room_info = room.clone_info();
     // An unnamed room with fewer heroes than that has no other members.
     let num_known_members = if room_info.heroes().len() < 5 { 1 } else { 6 };
 
     room_info.state() == RoomState::Joined
-        && !room_info.are_members_synced()
+        && !room_info.were_members_synced()
         && room_info.joined_members_count() <= num_known_members
 }
 
