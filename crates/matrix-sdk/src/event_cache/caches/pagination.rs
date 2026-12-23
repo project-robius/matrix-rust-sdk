@@ -298,13 +298,16 @@ where
 
     /// Run a single pagination request to the server.
     ///
-    /// Returns `Ok(None)` if the pagination token used during the request has
-    /// disappeared from the in-memory linked chunk after handling the response.
+    /// Returns `Ok(None)` if the timeline has been cleared during the request, or
+    /// the pagination token used for it has disappeared from the in-memory
+    /// linked chunk after handling the response.
     async fn paginate_backwards_with_network(
         &self,
         batch_size: u16,
         prev_token: Option<String>,
     ) -> Result<Option<BackPaginationOutcome>> {
+        let reset_count = self.cache.reset_count().await?;
+
         let Some((events, new_token)) =
             self.cache.paginate_backwards_with_network(batch_size, &prev_token).await?
         else {
@@ -316,7 +319,9 @@ where
             }));
         };
 
-        self.cache.conclude_backwards_pagination_from_network(events, prev_token, new_token).await
+        self.cache
+            .conclude_backwards_pagination_from_network(events, prev_token, new_token, reset_count)
+            .await
     }
 }
 
@@ -377,6 +382,11 @@ pub(in super::super) trait PaginatedCache {
 
     fn wait_for_prev_token(&self) -> impl Future<Output = ()> + SendOutsideWasm;
 
+    /// See [`EventLinkedChunk::reset_count`].
+    ///
+    /// [`EventLinkedChunk::reset_count`]: super::event_linked_chunk::EventLinkedChunk::reset_count
+    fn reset_count(&self) -> impl Future<Output = Result<usize>> + SendOutsideWasm;
+
     fn paginate_backwards_with_network(
         &self,
         batch_size: u16,
@@ -388,6 +398,7 @@ pub(in super::super) trait PaginatedCache {
         events: Vec<Event>,
         prev_token: Option<String>,
         new_token: Option<String>,
+        reset_count: usize,
     ) -> impl Future<Output = Result<Option<BackPaginationOutcome>>> + SendOutsideWasm;
 }
 

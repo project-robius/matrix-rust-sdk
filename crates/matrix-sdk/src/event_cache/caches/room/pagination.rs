@@ -318,6 +318,10 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
         self.pagination_batch_token_notifier.notified().await
     }
 
+    async fn reset_count(&self) -> Result<usize> {
+        Ok(self.state.read().await?.room_linked_chunk().reset_count())
+    }
+
     async fn paginate_backwards_with_network(
         &self,
         batch_size: u16,
@@ -344,6 +348,7 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
         events: Vec<Event>,
         prev_token: Option<String>,
         mut new_token: Option<String>,
+        reset_count: usize,
     ) -> Result<Option<BackPaginationOutcome>> {
         // If this is a gap in the history that we know, the room's threads have
         // missed these events too. A problem with them shouldn't get in the
@@ -368,6 +373,11 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
         };
 
         let mut state = self.state.write().await?;
+
+        if state.room_linked_chunk().reset_count() != reset_count {
+            // The events may be outdated, e.g. if the user ignores someone now.
+            return Ok(None);
+        }
 
         // Check that the previous token still exists; otherwise it's a sign
         // that the room's timeline has been cleared.

@@ -44,6 +44,9 @@ pub(in crate::event_cache) struct EventLinkedChunk {
 
     /// Tracker of the events ordering in this room.
     pub order_tracker: OrderTracker<Event, Gap>,
+
+    /// How many times [`Self::reset`] was called.
+    reset_count: usize,
 }
 
 impl Default for EventLinkedChunk {
@@ -75,7 +78,7 @@ impl EventLinkedChunk {
             .order_tracker(full_linked_chunk_metadata)
             .expect("`LinkedChunk` must have been built with `new_with_update_history`");
 
-        Self { chunks: linked_chunk, chunks_updates_as_vectordiffs, order_tracker }
+        Self { chunks: linked_chunk, chunks_updates_as_vectordiffs, order_tracker, reset_count: 0 }
     }
 
     /// Clear all events.
@@ -84,6 +87,15 @@ impl EventLinkedChunk {
     /// the ether, forever.
     pub fn reset(&mut self) {
         self.chunks.clear();
+        self.reset_count += 1;
+    }
+
+    /// Get how many times all events were cleared.
+    ///
+    /// If that changed since events were requested from the homeserver, its
+    /// response may be outdated, e.g. because the user ignores someone now.
+    pub fn reset_count(&self) -> usize {
+        self.reset_count
     }
 
     /// Push events after all events or gaps.

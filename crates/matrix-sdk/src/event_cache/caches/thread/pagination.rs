@@ -257,6 +257,10 @@ impl PaginatedCache for ThreadEventCacheWrapper {
         self.cache.pagination_batch_token_notifier.notified().await
     }
 
+    async fn reset_count(&self) -> Result<usize> {
+        Ok(self.cache.state.read().await?.thread_linked_chunk().reset_count())
+    }
+
     async fn paginate_backwards_with_network(
         &self,
         batch_size: u16,
@@ -288,6 +292,7 @@ impl PaginatedCache for ThreadEventCacheWrapper {
         mut events: Vec<Event>,
         prev_token: Option<String>,
         mut new_token: Option<String>,
+        reset_count: usize,
     ) -> Result<Option<BackPaginationOutcome>> {
         let Some(room) = self.cache.weak_room.get() else {
             // The client is shutting down.
@@ -313,6 +318,11 @@ impl PaginatedCache for ThreadEventCacheWrapper {
         }
 
         let mut state = self.cache.state.write().await?;
+
+        if state.thread_linked_chunk().reset_count() != reset_count {
+            // The events may be outdated, e.g. if the user ignores someone now.
+            return Ok(None);
+        }
 
         // Check that the previous token still exists; otherwise it's a sign
         // that the thread's timeline has been cleared.
