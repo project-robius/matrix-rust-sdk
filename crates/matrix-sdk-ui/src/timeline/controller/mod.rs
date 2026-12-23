@@ -877,7 +877,7 @@ impl<P: RoomDataProvider> TimelineController<P> {
             if let Some(fully_read_event_id) =
                 self.room_data_provider.load_fully_read_marker().await
             {
-                state.handle_fully_read_marker(fully_read_event_id);
+                state.handle_fully_read_marker(fully_read_event_id, &self.room_data_provider);
             } else {
                 // Fall back to read receipt if no fully read marker exists.
                 let own_user_id = self.room_data_provider.own_user_id();
@@ -917,14 +917,20 @@ impl<P: RoomDataProvider> TimelineController<P> {
 
                 if let Some(latest_receipt_event_id) = latest_receipt {
                     debug!("no `m.fully_read` marker found, falling back to read receipt");
-                    state.handle_fully_read_marker(latest_receipt_event_id);
+                    state.handle_fully_read_marker(
+                        latest_receipt_event_id,
+                        &self.room_data_provider,
+                    );
                 }
             }
         }
     }
 
     pub(super) async fn handle_fully_read_marker(&self, fully_read_event_id: OwnedEventId) {
-        self.state.write().await.handle_fully_read_marker(fully_read_event_id);
+        self.state
+            .write()
+            .await
+            .handle_fully_read_marker(fully_read_event_id, &self.room_data_provider);
     }
 
     pub(super) async fn handle_active_call_update(

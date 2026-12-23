@@ -1075,13 +1075,20 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
     }
 
     #[instrument(skip_all)]
-    pub(super) fn set_fully_read_event(&mut self, fully_read_event_id: OwnedEventId) {
+    pub(super) fn set_fully_read_event(
+        &mut self,
+        fully_read_event_id: OwnedEventId,
+        stand_in: Option<OwnedEventId>,
+    ) {
         // A similar event has been handled already. We can ignore it.
-        if self.meta.raw_fully_read_event.as_ref().is_some_and(|id| *id == fully_read_event_id) {
+        if self.meta.raw_fully_read_event.as_ref().is_some_and(|id| *id == fully_read_event_id)
+            && self.meta.fully_read_stand_in == stand_in
+        {
             return;
         }
 
         self.meta.raw_fully_read_event = Some(fully_read_event_id);
+        self.meta.fully_read_stand_in = stand_in;
         self.meta.update_read_marker(&mut self.items);
     }
 

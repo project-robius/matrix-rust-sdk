@@ -126,6 +126,10 @@ pub(in crate::timeline) struct TimelineMetadata {
     /// [`Self::resolve_fully_read_event_id`].
     pub raw_fully_read_event: Option<OwnedEventId>,
 
+    /// The event to go by while [`Self::raw_fully_read_event`] isn't loaded, if
+    /// the homeserver may not return that one (anymore).
+    pub fully_read_stand_in: Option<OwnedEventId>,
+
     /// The value of [`Self::resolve_fully_read_event_id`], published on every
     /// commit.
     pub fully_read_event_id: SharedObservable<Option<OwnedEventId>>,
@@ -182,6 +186,7 @@ impl TimelineMetadata {
             aggregations: Default::default(),
             replies: Default::default(),
             raw_fully_read_event: Default::default(),
+            fully_read_stand_in: Default::default(),
             fully_read_event_id: SharedObservable::new(None),
             // It doesn't make sense to set this to false until we fill the
             // `raw_fully_read_event` field, otherwise we'll keep on exiting early
@@ -273,21 +278,25 @@ impl TimelineMetadata {
     ///
     /// The fully read event may not be rendered (e.g. a reaction, an edit, or
     /// an event filtered out). If it isn't loaded, or no visible event before
-    /// it is, its own ID is returned.
+    /// it is, its stand-in is used, or else its own ID is returned.
     pub fn resolve_fully_read_event_id(
         &self,
         all_remote_events: &AllRemoteEvents,
     ) -> Option<OwnedEventId> {
         let fully_read_event = self.raw_fully_read_event.as_ref()?;
 
-        Some(
+        let closest_visible_event = |event_id: &OwnedEventId| {
             all_remote_events
                 .iter()
                 .rev()
-                .skip_while(|ev| ev.event_id != *fully_read_event)
+                .skip_while(|ev| ev.event_id != *event_id)
                 .find(|ev| ev.visible)
-                .map_or_else(|| fully_read_event.clone(), |ev| ev.event_id.clone()),
-        )
+                .map(|ev| ev.event_id.clone())
+        };
+
+        closest_visible_event(fully_read_event)
+            .or_else(|| closest_visible_event(self.fully_read_stand_in.as_ref()?))
+            .or_else(|| Some(fully_read_event.clone()))
     }
 
     /// Try to update the read marker item in the timeline.

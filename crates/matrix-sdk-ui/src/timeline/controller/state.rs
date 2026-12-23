@@ -139,9 +139,20 @@ impl<P: RoomDataProvider> TimelineState<P> {
 
     /// Marks the given event as fully read, using the read marker received from
     /// sync.
-    pub(super) fn handle_fully_read_marker(&mut self, fully_read_event_id: OwnedEventId) {
+    pub(super) fn handle_fully_read_marker(
+        &mut self,
+        fully_read_event_id: OwnedEventId,
+        room_data_provider: &P,
+    ) {
+        let stand_in = room_data_provider
+            .room_info()
+            .read()
+            .read_receipts()
+            .stand_in_for_pending(&fully_read_event_id)
+            .map(ToOwned::to_owned);
+
         let mut txn = self.transaction();
-        txn.set_fully_read_event(fully_read_event_id);
+        txn.set_fully_read_event(fully_read_event_id, stand_in);
         txn.commit();
     }
 
