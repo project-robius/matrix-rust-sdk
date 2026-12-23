@@ -479,11 +479,11 @@ impl Aggregation {
                     let reactions = event.to_mut().reactions_mut();
                     let by_user = reactions.get_mut(key);
                     if let Some(by_user) = by_user {
-                        by_user.swap_remove(sender);
+                        by_user.shift_remove(sender);
                         // If this was the last reaction, remove the entire map
                         // for this key.
                         if by_user.is_empty() {
-                            reactions.swap_remove(key);
+                            reactions.shift_remove(key);
                         }
                     }
                     ApplyAggregationResult::UpdatedItem
