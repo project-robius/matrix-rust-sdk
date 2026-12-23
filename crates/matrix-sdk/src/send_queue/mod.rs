@@ -2606,16 +2606,36 @@ impl QueueStorage {
                         edit_event.event_type().to_string(),
                     );
 
+                    let transaction_id =
+                        OwnedTransactionId::from(dependent_request.own_transaction_id);
                     store
                         .save_send_queue_request(
                             &self.room_id,
-                            dependent_request.own_transaction_id.into(),
+                            transaction_id.clone(),
                             dependent_request.created_at,
-                            serializable.into(),
+                            serializable.clone().into(),
                             Self::HIGH_PRIORITY,
                         )
                         .await
                         .map_err(RoomSendQueueStorageError::StateStoreError)?;
+
+                    // So far, observers only know that the parent event's local
+                    // echo has new content. Now that this edit is an event of
+                    // its own, which may not get sent for a while, its local
+                    // echo tells them that it's still pending.
+                    new_updates.push(RoomSendQueueUpdate::NewLocalEvent(LocalEcho {
+                        transaction_id: transaction_id.clone(),
+                        content: LocalEchoContent::Event {
+                            serialized_event: serializable,
+                            send_handle: SendHandle {
+                                room: room.send_queue(),
+                                transaction_id,
+                                media_handles: vec![],
+                                created_at: dependent_request.created_at,
+                            },
+                            send_error: None,
+                        },
+                    }));
                 } else {
                     // The parent event is still local; update the local echo.
                     let parent_transaction_id = &dependent_request.parent_transaction_id;

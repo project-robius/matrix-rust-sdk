@@ -1348,9 +1348,10 @@ async fn test_edit() {
     // The queue sends the first event, without the edit.
     assert_update!((global_watch, watch) => sent { txn = txn1, });
 
-    // The queue sends the edit; we can't check the transaction id because it's
-    // unknown.
-    assert_update!((global_watch, watch) => sent {});
+    // The edit becomes an event of its own, and the queue sends that.
+    let (edit_txn, _) =
+        assert_update!((global_watch, watch) => local echo { body = "* it's never too late!" });
+    assert_update!((global_watch, watch) => sent { txn = edit_txn, });
 
     // The queue sends the second event.
     assert_update!((global_watch, watch) => sent { txn = txn2, });
@@ -1549,8 +1550,23 @@ async fn test_edit_with_poll_start() {
     // Now the server will process the events in order.
     assert_update!((global_watch, watch) => sent { txn = txn1, });
 
-    // Let a bit of time to process the edit event sent to the server for txn1.
-    assert_update!((global_watch, watch) => sent {});
+    // The edit becomes an event of its own, and the server processes that too.
+    assert_let!(
+        Ok(Ok(RoomSendQueueUpdate::NewLocalEvent(LocalEcho {
+            content: LocalEchoContent::Event { serialized_event, send_error: None, .. },
+            transaction_id: edit_txn,
+        }))) = timeout(Duration::from_secs(1), watch.recv()).await
+    );
+    assert_matches!(
+        global_watch.recv().await,
+        Ok(SendQueueUpdate { update: RoomSendQueueUpdate::NewLocalEvent(_), .. })
+    );
+    assert_let!(
+        AnyMessageLikeEventContent::UnstablePollStart(edit) =
+            serialized_event.deserialize().unwrap()
+    );
+    assert_eq!(edit.poll_start().question.text, "edited question");
+    assert_update!((global_watch, watch) => sent { txn = edit_txn, });
 
     assert!(watch.is_empty());
 }
@@ -4753,9 +4769,9 @@ async fn test_update_caption_while_sending_media_event() {
     sleep(Duration::from_secs(1)).await;
     assert_update!((global_watch, watch) => sent { txn = upload_txn, });
 
-    // Then the edit event is set, with another transaction id we don't know
-    // about.
-    assert_update!((global_watch, watch) => sent {});
+    // Then the edit becomes an event of its own, and it's sent too.
+    let (edit_txn, _, _) = assert_update!((global_watch, watch) => local echo event);
+    assert_update!((global_watch, watch) => sent { txn = edit_txn, });
 
     // The edit kept the custom field in its new content only, so it doesn't
     // notify again.
