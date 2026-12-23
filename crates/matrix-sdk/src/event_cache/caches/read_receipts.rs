@@ -100,6 +100,7 @@
 //! [`ThreadEventCache`]: super::thread::ThreadEventCache
 
 use std::{
+    cmp::max,
     collections::{BTreeMap, HashMap, HashSet},
     iter::once,
     mem::take,
@@ -920,6 +921,8 @@ pub(super) async fn update_thread_mentions(
                     event_id: event_id.to_owned(),
                     thread_root,
                     edited_event_id: edited_event_id(event),
+                    sender: event.sender(),
+                    unread_at: event.timestamp(),
                 });
             }
         } else if is_unread_in_room {
@@ -992,33 +995,46 @@ pub(super) async fn update_thread_mentions(
     for mention in mentions.iter() {
         let stored_event;
         let event = if let Some(event) = loaded_mentions.get(&*mention.event_id) {
-            *event
-        } else if let Some(event) =
-            store.find_event(event_filter.room_id, &mention.event_id).await?
-        {
-            stored_event = event;
-            &stored_event
+            Some(*event)
         } else {
             // The event is missing once the cache was cleared.
+            stored_event = store.find_event(event_filter.room_id, &mention.event_id).await?;
+            stored_event.as_ref()
+        };
+
+        // Mentions that older versions stored don't have this.
+        let Some(unread_at) = mention.unread_at.or_else(|| event?.timestamp()) else { continue };
+
+        let receipts = receipts.iter().filter(|(receipt_thread, ..)| match receipt_thread {
+            ReceiptThread::Thread(thread_root) => *thread_root == mention.thread_root,
+            _ => true,
+        });
+        // `None` if we don't have one of the events, e.g. because it's in a gap.
+        let is_covered_by = |event_id: &EventId| {
+            Some(event_orders.get(event_id)? >= event_orders.get(&mention.event_id)?)
+        };
+
+        let unread_at = receipts
+            .clone()
+            .filter(|(_, event_id, _)| is_covered_by(event_id) == Some(false))
+            .filter_map(|(.., ts)| *ts)
+            .fold(unread_at, max);
+
+        if receipts.clone().any(|(_, event_id, ts)| {
+            is_covered_by(event_id).unwrap_or_else(|| *ts > Some(unread_at))
+        }) {
+            continue;
+        }
+
+        let Some(event) = event else {
+            if !seen_mentions.iter().any(|seen| seen == mention.counted_event_id()) {
+                unread_mentions
+                    .push(UnreadThreadMention { unread_at: Some(unread_at), ..mention.clone() });
+            }
             continue;
         };
 
-        let is_read = receipts.iter().any(|(receipt_thread, event_id, ts)| {
-            let is_covering_thread = match receipt_thread {
-                ReceiptThread::Thread(thread_root) => *thread_root == mention.thread_root,
-                _ => true,
-            };
-
-            is_covering_thread
-                && match (event_orders.get(event_id), event_orders.get(&mention.event_id)) {
-                    (Some(receipt_order), Some(mention_order)) => receipt_order >= mention_order,
-                    // We don't have the receipt's event, e.g. because it's in a
-                    // gap, so all we can go by is when it was sent.
-                    _ => ts.zip(event.timestamp()).is_some_and(|(ts, sent_ts)| ts >= sent_ts),
-                }
-        });
-
-        if is_read || is_redacted(event.raw()) || has_seen_mentions(seen_mentions, event) {
+        if is_redacted(event.raw()) || has_seen_mentions(seen_mentions, event) {
             continue;
         }
 
@@ -1032,9 +1048,11 @@ pub(super) async fn update_thread_mentions(
             continue;
         }
 
-        // Mentions that older versions stored don't have the edited event yet.
+        // Mentions that older versions stored don't have these yet.
         unread_mentions.push(UnreadThreadMention {
             edited_event_id: edited_event_id(event),
+            sender: event.sender(),
+            unread_at: Some(unread_at),
             ..mention.clone()
         });
     }

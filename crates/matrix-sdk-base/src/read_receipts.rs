@@ -24,7 +24,7 @@
 use std::num::NonZeroUsize;
 
 use matrix_sdk_common::ring_buffer::RingBuffer;
-use ruma::{EventId, MilliSecondsSinceUnixEpoch, OwnedEventId};
+use ruma::{EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedUserId};
 use serde::{Deserialize, Serialize};
 
 /// The latest read receipt known for a room.
@@ -48,6 +48,20 @@ pub struct UnreadThreadMention {
     /// mention. An event and its edits count as one mention.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edited_event_id: Option<OwnedEventId>,
+
+    /// Who sent the event. Unlike the event itself, this is still there after
+    /// the event cache was cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<OwnedUserId>,
+
+    /// The last time at which the user hadn't read the event yet as far as we
+    /// know, so at first when it was sent.
+    ///
+    /// If we can't tell whether a receipt covers it by the order of the events,
+    /// because one of them is missing, then only a receipt from after this time
+    /// does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_at: Option<MilliSecondsSinceUnixEpoch>,
 }
 
 impl UnreadThreadMention {
