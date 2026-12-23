@@ -139,6 +139,9 @@ pub(in crate::timeline) struct TimelineMetadata {
     /// - The fully-read marker item would be the last item in the timeline.
     pub has_up_to_date_read_marker_item: bool,
 
+    /// The event that the read marker item was last placed for.
+    pub read_marker_item_event_id: Option<OwnedEventId>,
+
     /// Read receipts related state.
     ///
     /// TODO: move this over to the event cache (see also #3058).
@@ -184,6 +187,7 @@ impl TimelineMetadata {
             // `raw_fully_read_event` field, otherwise we'll keep on exiting early
             // in `Self::update_read_marker`.
             has_up_to_date_read_marker_item: true,
+            read_marker_item_event_id: None,
             read_receipts: Default::default(),
             room_version_rules,
             unable_to_decrypt_hook,
@@ -293,6 +297,7 @@ impl TimelineMetadata {
             return;
         };
         trace!(?fully_read_event, "Updating read marker");
+        self.read_marker_item_event_id = Some(fully_read_event.clone());
 
         let read_marker_idx = items
             .iter_remotes_region()

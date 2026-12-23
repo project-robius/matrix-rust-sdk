@@ -1085,7 +1085,16 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
         self.meta.update_read_marker(&mut self.items);
     }
 
-    pub(super) fn commit(self) {
+    pub(super) fn commit(mut self) {
+        let fully_read_event_id =
+            self.meta.resolve_fully_read_event_id(self.items.all_remote_events());
+
+        // The read marker item was placed as soon as there was an event for it,
+        // but a better one may have been added since then.
+        if self.meta.read_marker_item_event_id != fully_read_event_id {
+            self.meta.update_read_marker(&mut self.items);
+        }
+
         // Update the `subscriber_skip_count` value.
         let previous_number_of_items = self.number_of_items_when_transaction_started;
         let next_number_of_items = self.items.len();
@@ -1100,8 +1109,6 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
                 .update(count, matches!(self.focus, TimelineFocusKind::Live { .. }));
         }
 
-        let fully_read_event_id =
-            self.meta.resolve_fully_read_event_id(self.items.all_remote_events());
         let fully_read_event_id_observable = self.meta.fully_read_event_id.clone();
 
         // Replace the pointer to the previous meta with the new one.
