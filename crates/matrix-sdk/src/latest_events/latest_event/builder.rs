@@ -158,9 +158,29 @@ impl Builder {
             }
         };
 
-        // When the room has been emptied, or the current event has been
-        // redacted, we must erase any previous value.
-        if room_has_been_emptied || is_redacted(&current_event, room_event_cache).await {
+        // An emptied room still has the same latest event, unless the room has
+        // been emptied because the user ignores the sender of that event now.
+        // The other events are gone too, so they have to be loaded again to
+        // find the latest one of them.
+        if room_has_been_emptied {
+            let has_latest_event = match &current_event {
+                LatestEventValue::None | LatestEventValue::RemoteInvite { .. } => false,
+                LatestEventValue::Remote(event) => !room_event_cache.is_sender_ignored(event).await,
+                LatestEventValue::LocalIsSending(_)
+                | LatestEventValue::LocalHasBeenSent { .. }
+                | LatestEventValue::LocalCannotBeSent(_) => true,
+            };
+
+            return if has_latest_event {
+                (None, NeedMoreEvents::No)
+            } else {
+                (Some(LatestEventValue::default()), NeedMoreEvents::Yes)
+            };
+        }
+
+        // When the current event has been redacted, we must erase any previous
+        // value.
+        if is_redacted(&current_event, room_event_cache).await {
             current_value_must_be_erased = true;
         }
 
@@ -1773,7 +1793,7 @@ mod builder_tests {
 
     use super::{
         super::RemoteLatestEventValue, BufferOfValuesForLocalEvents, Builder, LatestEventValue,
-        MAX_STORED_CHUNKS_TO_SCAN, RoomEventCache, RoomSendQueueUpdate,
+        MAX_STORED_CHUNKS_TO_SCAN, NeedMoreEvents, RoomEventCache, RoomSendQueueUpdate,
     };
     use crate::{
         Client, Error,
@@ -2322,7 +2342,7 @@ mod builder_tests {
         // Now, let's clear all rooms.
         event_cache.clear_all_rooms().await.unwrap();
 
-        // The latest event has been erased!
+        // The latest event is still the same.
         assert_matches!(
             Builder::new_remote(
                 &room_event_cache,
@@ -2331,9 +2351,8 @@ mod builder_tests {
                 None,
                 MAX_STORED_CHUNKS_TO_SCAN
             )
-            .await
-            .0,
-            Some(LatestEventValue::None)
+            .await,
+            (None, NeedMoreEvents::No)
         );
     }
 

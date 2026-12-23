@@ -296,6 +296,14 @@ impl RoomEventCache {
         self.inner.state.write().await?.update_read_receipts(None, &[]).await
     }
 
+    /// Does the user ignore the sender of this event?
+    pub(crate) async fn is_sender_ignored(&self, event: &Event) -> bool {
+        let Some(room) = self.inner.weak_room.get() else { return false };
+        let Some(sender) = event.sender() else { return false };
+
+        room.client().is_user_ignored(&sender).await
+    }
+
     /// Load older events until the room's unread counts are complete.
     pub(super) async fn recount_unread_events(&self) -> Result<()> {
         self.inner.state.read().await?.set_needs_older_events(true);
