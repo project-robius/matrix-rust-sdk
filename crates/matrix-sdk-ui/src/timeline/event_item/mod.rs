@@ -160,6 +160,12 @@ pub(super) struct UnredactedEventTimelineItem {
     /// The reactions before redaction.
     reactions: ReactionsByKeyBySender,
 
+    /// Send state of our own pending edits before redaction, if any.
+    edit_send_state: Option<EventSendState>,
+
+    /// The message before our pending edits, if any.
+    unedited_kind: Option<Box<MsgLikeKind>>,
+
     /// JSON of the original event.
     pub(crate) original_json: Option<Raw<AnySyncTimelineEvent>>,
 
@@ -605,6 +611,8 @@ impl EventTimelineItem {
         let unredacted_item = is_local.then(|| UnredactedEventTimelineItem {
             content: self.content.clone(),
             reactions: self.reactions.clone(),
+            edit_send_state: self.edit_send_state.clone(),
+            unedited_kind: self.unedited_kind.clone(),
             original_json: self.original_json().cloned(),
             latest_edit_json: self.latest_edit_json().cloned(),
         });
@@ -656,9 +664,9 @@ impl EventTimelineItem {
             unredacted_item: None,
             redaction_send_state: None,
             redaction_reason: None,
-            edit_send_state: None,
+            edit_send_state: unredacted_item.edit_send_state.clone(),
             reactions: unredacted_item.reactions.clone(),
-            unedited_kind: None,
+            unedited_kind: unredacted_item.unedited_kind.clone(),
             kind,
             is_room_encrypted: self.is_room_encrypted,
         }
@@ -903,30 +911,6 @@ impl Deref for ReactionsByKeyBySender {
 impl DerefMut for ReactionsByKeyBySender {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
-    }
-}
-
-impl ReactionsByKeyBySender {
-    /// Removes (in place) a reaction from the sender with the given annotation
-    /// from the mapping.
-    ///
-    /// Returns true if the reaction was found and thus removed, false
-    /// otherwise.
-    pub(crate) fn remove_reaction(
-        &mut self,
-        sender: &UserId,
-        annotation: &str,
-    ) -> Option<ReactionInfo> {
-        if let Some(by_user) = self.0.get_mut(annotation)
-            && let Some(info) = by_user.swap_remove(sender)
-        {
-            // If this was the last reaction, remove the annotation entry.
-            if by_user.is_empty() {
-                self.0.swap_remove(annotation);
-            }
-            return Some(info);
-        }
-        None
     }
 }
 

@@ -31,7 +31,7 @@ use matrix_sdk::{
     deserialized_responses::TimelineEvent,
     paginators::{PaginableRoom, PaginatorError, thread::PaginableThread},
     room::{EventWithContextResponse, Messages, MessagesOptions, Relations},
-    send_queue::RoomSendQueueUpdate,
+    send_queue::{RoomSendQueueUpdate, SendHandle},
     test_utils::mocks::MatrixMockServer,
 };
 use matrix_sdk_base::{RoomInfo, RoomState, crypto::types::events::CryptoContextInfo};
@@ -417,14 +417,9 @@ impl RoomDataProvider for TestRoomDataProvider {
         Ok(())
     }
 
-    async fn redact<'a>(
-        &'a self,
-        event_id: &'a EventId,
-        _reason: Option<&'a str>,
-        _transaction_id: Option<OwnedTransactionId>,
-    ) -> Result<(), super::Error> {
-        self.redacted.write().await.push(event_id.to_owned());
-        Ok(())
+    async fn redact(&self, event_id: OwnedEventId) -> Result<Option<SendHandle>, super::Error> {
+        self.redacted.write().await.push(event_id);
+        Ok(None)
     }
 
     fn room_info(&self) -> Subscriber<RoomInfo> {

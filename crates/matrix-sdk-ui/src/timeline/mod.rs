@@ -692,6 +692,9 @@ impl Timeline {
     ///
     /// When redacting a previous reaction, the redaction reason is not set.
     ///
+    /// Both the reaction and its redaction are sent by the room's send queue,
+    /// i.e. as soon as there's a connection.
+    ///
     /// Ensures that only one reaction is sent at a time to avoid race
     /// conditions and spamming the homeserver with requests.
     ///

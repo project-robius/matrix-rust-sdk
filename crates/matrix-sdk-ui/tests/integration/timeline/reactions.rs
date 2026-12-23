@@ -16,7 +16,11 @@ use std::{assert_matches, time::Duration};
 
 use eyeball_im::VectorDiff;
 use futures_util::StreamExt as _;
-use matrix_sdk::{assert_let_timeout, test_utils::mocks::MatrixMockServer};
+use matrix_sdk::{
+    assert_let_timeout,
+    send_queue::{LocalEcho, LocalEchoContent, RoomSendQueueUpdate},
+    test_utils::mocks::MatrixMockServer,
+};
 use matrix_sdk_test::{JoinedRoomBuilder, User, async_test, event_factory::EventFactory};
 use matrix_sdk_ui::timeline::{EventSendState, RoomExt as _};
 use ruma::{event_id, events::room::message::RoomMessageEventContent, room_id};
@@ -194,8 +198,8 @@ async fn test_abort_before_being_sent() {
 
 #[async_test]
 async fn test_redact_failed() {
-    // This test checks that if a reaction redaction failed, then we re-insert
-    // the reaction after displaying it was removed.
+    // This test checks that if a reaction redaction failed for good, then we
+    // re-insert the reaction once that redaction has been cancelled.
 
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
@@ -243,20 +247,51 @@ async fn test_redact_failed() {
     assert!(date_divider.is_date_divider());
 
     // Now, redact the annotation we previously added.
-    server.mock_room_redact().error500().named("redact").mock_once().mount().await;
+    server
+        .mock_room_redact()
+        .respond_with_code_and_json(
+            403,
+            json!({
+                "errcode": "M_FORBIDDEN",
+                "error": "You don't have permission to redact events",
+            }),
+        )
+        .named("redact")
+        .mock_once()
+        .mount()
+        .await;
 
-    // We toggle the reaction, which fails with an error.
-    timeline.toggle_reaction(&item_id, "😆").await.unwrap_err();
+    let (_, mut send_queue_stream) = room.send_queue().subscribe().await.unwrap();
 
+    // We toggle the reaction, which queues the redaction.
+    timeline.toggle_reaction(&item_id, "😆").await.unwrap();
+
+    assert_let_timeout!(
+        Ok(RoomSendQueueUpdate::NewLocalEvent(LocalEcho {
+            content: LocalEchoContent::Redaction { send_handle, .. },
+            ..
+        })) = send_queue_stream.recv()
+    );
+
+    // The reaction is removed (assuming the redaction works)…
     assert_let_timeout!(Some(timeline_updates) = stream.next());
-    assert_eq!(timeline_updates.len(), 2);
-
-    // The local echo is removed (assuming the redaction works)…
+    assert_eq!(timeline_updates.len(), 1);
     assert_let!(VectorDiff::Set { index: 1, value: item } = &timeline_updates[0]);
     assert!(item.as_event().unwrap().reactions().is_empty());
 
-    // …then added back, after redaction failed.
-    assert_let!(VectorDiff::Set { index: 1, value: item } = &timeline_updates[1]);
+    // …and stays that way while the redaction that failed is in the queue…
+    assert_let_timeout!(
+        Ok(RoomSendQueueUpdate::SendError { is_recoverable: false, .. }) = send_queue_stream.recv()
+    );
+    sleep(Duration::from_millis(150)).await;
+    assert_pending!(stream);
+
+    // …then added back, once that has been cancelled.
+    assert!(send_handle.abort().await.unwrap());
+
+    assert_let_timeout!(Some(timeline_updates) = stream.next());
+    assert_eq!(timeline_updates.len(), 1);
+    assert_let!(VectorDiff::Set { index: 1, value: item } = &timeline_updates[0]);
     assert_eq!(item.as_event().unwrap().reactions().len(), 1);
 
     sleep(Duration::from_millis(150)).await;

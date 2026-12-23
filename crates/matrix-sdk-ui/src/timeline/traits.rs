@@ -20,10 +20,11 @@ use matrix_sdk::{
     Result, Room, SendOutsideWasm,
     deserialized_responses::TimelineEvent,
     paginators::{PaginableRoom, thread::PaginableThread},
+    send_queue::SendHandle,
 };
 use matrix_sdk_base::{RoomInfo, crypto::types::events::CryptoContextInfo};
 use ruma::{
-    EventId, OwnedEventId, OwnedTransactionId, OwnedUserId, RoomId, UserId,
+    EventId, OwnedEventId, OwnedUserId, RoomId, UserId,
     events::{
         AnyMessageLikeEventContent,
         fully_read::FullyReadEventContent,
@@ -34,7 +35,7 @@ use ruma::{
 };
 use tracing::error;
 
-use super::{Profile, RedactError, TimelineBuilder};
+use super::{Profile, TimelineBuilder};
 use crate::timeline::{
     self, Timeline, TimelineReadReceiptTracking, latest_event::LatestEventValue,
     thread_list_service::ThreadListService,
@@ -137,13 +138,14 @@ pub(super) trait RoomDataProvider:
         extra_content: Option<serde_json::Map<String, serde_json::Value>>,
     ) -> impl Future<Output = Result<(), super::Error>> + SendOutsideWasm + '_;
 
-    /// Redact an event from that room.
-    fn redact<'a>(
-        &'a self,
-        event_id: &'a EventId,
-        reason: Option<&'a str>,
-        transaction_id: Option<OwnedTransactionId>,
-    ) -> impl Future<Output = Result<(), super::Error>> + SendOutsideWasm + 'a;
+    /// Queue the redaction of an event from that room.
+    ///
+    /// Returns the handle of the queued redaction, which can only be missing in
+    /// testing contexts.
+    fn redact(
+        &self,
+        event_id: OwnedEventId,
+    ) -> impl Future<Output = Result<Option<SendHandle>, super::Error>> + SendOutsideWasm + '_;
 
     fn room_info(&self) -> Subscriber<RoomInfo>;
 
@@ -248,18 +250,8 @@ impl RoomDataProvider for Room {
         Ok(())
     }
 
-    async fn redact<'a>(
-        &'a self,
-        event_id: &'a EventId,
-        reason: Option<&'a str>,
-        transaction_id: Option<OwnedTransactionId>,
-    ) -> Result<(), super::Error> {
-        let _ = self
-            .redact(event_id, reason, transaction_id)
-            .await
-            .map_err(RedactError::HttpError)
-            .map_err(super::Error::RedactError)?;
-        Ok(())
+    async fn redact(&self, event_id: OwnedEventId) -> Result<Option<SendHandle>, super::Error> {
+        Ok(Some(self.send_queue().redact(event_id, None).await?))
     }
 
     fn room_info(&self) -> Subscriber<RoomInfo> {
