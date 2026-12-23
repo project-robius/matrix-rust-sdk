@@ -273,6 +273,37 @@ impl Aggregation {
         matches!(self.kind, AggregationKind::Redaction { .. })
     }
 
+    /// Whether this is a redaction that can't be cancelled anymore, since the
+    /// server has it.
+    fn is_final_redaction(&self) -> bool {
+        self.is_redaction() && !self.is_local()
+    }
+
+    /// Change the given item with `change`, because of this aggregation.
+    ///
+    /// While our own redaction of the item is pending, anything but a redaction
+    /// changes what the item will be again if that redaction gets cancelled.
+    fn change_item<T>(
+        &self,
+        event: &mut Cow<'_, EventTimelineItem>,
+        rules: &RoomVersionRules,
+        change: impl FnOnce(&mut Cow<'_, EventTimelineItem>) -> T,
+    ) -> T {
+        if self.is_redaction() || event.unredacted_item.is_none() {
+            return change(event);
+        }
+
+        let mut unredacted = Cow::Owned(event.unredact());
+        let result = change(&mut unredacted);
+
+        let mut redacted = unredacted.redact(&rules.redaction, true);
+        redacted.redaction_send_state = event.redaction_send_state.clone();
+        redacted.redaction_reason = event.redaction_reason.clone();
+        *event = Cow::Owned(redacted);
+
+        result
+    }
+
     /// Apply an aggregation in-place to a given [`TimelineItemContent`].
     ///
     /// In case of success, returns an enum indicating whether the applied
@@ -550,10 +581,21 @@ pub(crate) struct Aggregations {
 }
 
 impl Aggregations {
-    /// Clear all the known aggregations from all the mappings.
+    /// Clear all the known aggregations from all the mappings, except for our
+    /// own ones that haven't come back from the server yet: the others are
+    /// added again along with the events.
     pub fn clear(&mut self) {
-        self.related_events.clear();
-        self.inverted_map.clear();
+        self.related_events.retain(|_, aggregations| {
+            aggregations.retain(|agg| agg.send_state.is_some());
+            !aggregations.is_empty()
+        });
+        self.inverted_map = self
+            .related_events
+            .iter()
+            .flat_map(|(target, aggregations)| {
+                aggregations.iter().map(|agg| (agg.own_id.clone(), target.clone()))
+            })
+            .collect();
         self.pending_beacon_stops.clear();
     }
 
@@ -605,20 +647,19 @@ impl Aggregations {
     /// Add a given aggregation that relates to the [`TimelineItemContent`]
     /// identified by the given [`TimelineEventItemId`].
     pub fn add(&mut self, related_to: TimelineEventItemId, aggregation: Aggregation) {
-        // If the aggregation is a redaction, it invalidates all the other
-        // aggregations; remove them.
-        if matches!(aggregation.kind, AggregationKind::Redaction { .. }) {
+        // If the aggregation is a redaction that can't be cancelled anymore, it
+        // invalidates all the other aggregations; remove them.
+        if aggregation.is_final_redaction() {
             for agg in self.related_events.remove(&related_to).unwrap_or_default() {
                 self.inverted_map.remove(&agg.own_id);
             }
         }
 
-        // If there was any redaction among the current aggregation, adding a
-        // new one should be a noop.
+        // If there was any such redaction among the current aggregations, adding
+        // a new one should be a noop.
         if let Some(previous_aggregations) = self.related_events.get(&related_to)
-            && previous_aggregations
-                .iter()
-                .any(|agg| matches!(agg.kind, AggregationKind::Redaction { .. }))
+            && previous_aggregations.iter().any(Aggregation::is_final_redaction)
+            && !aggregation.is_redaction()
         {
             return;
         }
@@ -740,62 +781,43 @@ impl Aggregations {
             AggregationKind::Reaction { key, sender, .. } => {
                 self.find_reaction(target, key, sender)
             }
+            // An item remains redacted as long as there's any redaction.
+            AggregationKind::Redaction { .. } => {
+                self.applied_to(target).find(|agg| agg.is_redaction())
+            }
             _ => self.applied_to(target).find(|agg| agg.own_id == aggregation.own_id),
         };
 
-        if let Some((item_pos, item)) = rfind_event_by_item_id(items, target) {
-            let mut cowed = Cow::Borrowed(&*item);
+        let Some((item_pos, item)) = rfind_event_by_item_id(items, target) else {
+            info!("missing related-to item ({target:?}) for aggregation {:?}", aggregation.own_id);
+            return;
+        };
+
+        let mut cowed = Cow::Borrowed(&*item);
+        let updated = aggregation.change_item(&mut cowed, rules, |event| {
             let result = match applied {
-                Some(applied) => applied.apply(&mut cowed, rules),
-                None => aggregation.unapply(&mut cowed),
+                Some(applied) => applied.apply(event, rules),
+                None => aggregation.unapply(event),
             };
             match result {
-                ApplyAggregationResult::UpdatedItem => {
-                    trace!("updated the item of a removed or redacted aggregation");
-                    items.replace(
-                        item_pos,
-                        TimelineItem::new(cowed.into_owned(), item.internal_id.to_owned()),
-                    );
-                }
-                ApplyAggregationResult::LeftItemIntact => {}
+                ApplyAggregationResult::UpdatedItem => true,
+                ApplyAggregationResult::LeftItemIntact => false,
                 ApplyAggregationResult::Error(err) => {
                     warn!("error when unapplying aggregation: {err}");
+                    false
                 }
+                // This edit has been removed; try to find another that still
+                // applies.
                 ApplyAggregationResult::Edit => {
-                    // This edit has been removed; try to find another that
-                    // still applies.
-                    let resolved = resolve_edits(self, target, items, &mut cowed);
-                    // Otherwise nothing is pending anymore: put back what our
-                    // edits replaced.
-                    if !resolved {
-                        if cowed.unedited_kind.is_none() && cowed.edit_send_state.is_none() {
-                            return;
-                        }
-                        let item = cowed.to_mut();
-                        if let Some(kind) = item.unedited_kind.take().map(|kind| *kind)
-                            && let TimelineItemContent::MsgLike(content) = &item.content
-                        {
-                            // A poll's votes live in the state an edit carries
-                            // over, so only put back the fields the edit
-                            // replaced.
-                            let kind = match (kind, &content.kind) {
-                                (MsgLikeKind::Poll(unedited), MsgLikeKind::Poll(current)) => {
-                                    MsgLikeKind::Poll(current.unedit(&unedited))
-                                }
-                                (kind, _) => kind,
-                            };
-                            item.content = TimelineItemContent::MsgLike(content.with_kind(kind));
-                        }
-                        item.edit_send_state = None;
-                    }
-                    items.replace(
-                        item_pos,
-                        TimelineItem::new(cowed.into_owned(), item.internal_id.to_owned()),
-                    );
+                    resolve_edits(self, target, items, event) || unapply_local_edits(event)
                 }
             }
-        } else {
-            info!("missing related-to item ({target:?}) for aggregation {:?}", aggregation.own_id);
+        });
+
+        if updated {
+            trace!("updated the item of a removed or redacted aggregation");
+            let new_item = TimelineItem::new(cowed.into_owned(), item.internal_id.to_owned());
+            items.replace(item_pos, new_item);
         }
     }
 
@@ -832,23 +854,36 @@ impl Aggregations {
             self.promote_pending_beacon_stop(sender, event_id.clone(), &live_location.beacon_info);
         }
 
-        let mut has_edits = false;
+        // Redactions come last: if one of our own gets cancelled, then all the
+        // other aggregations count again.
+        let (redactions, others): (Vec<_>, Vec<_>) =
+            self.applied_to(item_id).partition(|agg| agg.is_redaction());
 
-        for a in self.applied_to(item_id) {
+        let mut has_edits = false;
+        let mut result = Ok(());
+
+        for a in others {
             match a.apply(event, rules) {
                 ApplyAggregationResult::Edit => {
                     has_edits = true;
                 }
                 ApplyAggregationResult::UpdatedItem | ApplyAggregationResult::LeftItemIntact => {}
-                ApplyAggregationResult::Error(err) => return Err(err),
+                ApplyAggregationResult::Error(err) => {
+                    result = Err(err);
+                    break;
+                }
             }
         }
 
-        if has_edits {
+        if has_edits && result.is_ok() {
             resolve_edits(self, item_id, items, event);
         }
 
-        Ok(())
+        for redaction in redactions {
+            redaction.apply(event, rules);
+        }
+
+        result
     }
 
     /// Mark a target event as being sent (i.e. it transitions from an local
@@ -945,7 +980,9 @@ impl Aggregations {
         } else if let Some((idx, item)) = rfind_event_by_item_id(items, &target) {
             let siblings = self.related_events.get(&target).map(Vec::as_slice).unwrap_or(&[]);
             let mut cowed = Cow::Borrowed(&*item);
-            if updated.apply_send_state(siblings, &mut cowed) {
+            if updated
+                .change_item(&mut cowed, rules, |event| updated.apply_send_state(siblings, event))
+            {
                 let new_item = TimelineItem::new(cowed.into_owned(), item.internal_id.to_owned());
                 items.replace(idx, new_item);
             }
@@ -1001,28 +1038,36 @@ impl Aggregations {
         self.inverted_map.get(item)
     }
 
-    /// The aggregations that apply to `target`, i.e. those that haven't been
-    /// redacted.
-    ///
-    /// A redaction from the server removes an aggregation for good, whereas one
-    /// of our own might still be cancelled, so it leaves the aggregation in
-    /// place.
+    /// The aggregations that apply to `target`, see [`Self::applies_to`].
     fn applied_to(
         &self,
         target: &TimelineEventItemId,
     ) -> impl DoubleEndedIterator<Item = &Aggregation> {
-        self.related_events.get(target).into_iter().flatten().filter(|agg| !self.is_redacted(agg))
+        self.related_events
+            .get(target)
+            .into_iter()
+            .flatten()
+            .filter(|agg| self.applies_to(target, agg))
     }
 
-    /// Whether the given aggregation has been redacted, see
-    /// [`Self::applied_to`].
-    fn is_redacted(&self, aggregation: &Aggregation) -> bool {
+    /// Whether the given aggregation applies to `target`, i.e. hasn't been
+    /// redacted, neither itself nor along with `target`.
+    ///
+    /// The redaction of an aggregation by the server removes it for good,
+    /// whereas one of our own might still be cancelled, so it leaves the
+    /// aggregation in place.
+    ///
+    /// For the same reason, everything still applies while our own redaction of
+    /// `target` is pending, see [`Aggregation::change_item`].
+    fn applies_to(&self, target: &TimelineEventItemId, aggregation: &Aggregation) -> bool {
+        let is_redacted_by = |id, is_redaction: fn(&Aggregation) -> bool| {
+            self.related_events.get(id).is_some_and(|aggs| aggs.iter().any(is_redaction))
+        };
+
         // Redacting a redaction doesn't undo it.
-        !aggregation.is_redaction()
-            && self
-                .related_events
-                .get(&aggregation.own_id)
-                .is_some_and(|aggregations| aggregations.iter().any(Aggregation::is_redaction))
+        aggregation.is_redaction()
+            || !is_redacted_by(target, Aggregation::is_final_redaction)
+                && !is_redacted_by(&aggregation.own_id, Aggregation::is_redaction)
     }
 
     /// Find the latest reaction with the given key sent by `sender` on
@@ -1141,6 +1186,34 @@ fn resolve_edits(
     } else {
         false
     }
+}
+
+/// Put back what our own edits of the given item replaced, once none of them is
+/// left.
+///
+/// Returns true if there was anything to put back, false otherwise.
+fn unapply_local_edits(event: &mut Cow<'_, EventTimelineItem>) -> bool {
+    if event.unedited_kind.is_none() && event.edit_send_state.is_none() {
+        return false;
+    }
+
+    let item = event.to_mut();
+    if let Some(kind) = item.unedited_kind.take().map(|kind| *kind)
+        && let TimelineItemContent::MsgLike(content) = &item.content
+    {
+        // A poll's votes live in the state an edit carries over, so only put
+        // back the fields the edit replaced.
+        let kind = match (kind, &content.kind) {
+            (MsgLikeKind::Poll(unedited), MsgLikeKind::Poll(current)) => {
+                MsgLikeKind::Poll(current.unedit(&unedited))
+            }
+            (kind, _) => kind,
+        };
+        item.content = TimelineItemContent::MsgLike(content.with_kind(kind));
+    }
+    item.edit_send_state = None;
+
+    true
 }
 
 /// Find the position of an edit in the timeline: the position of the edit
@@ -1303,7 +1376,8 @@ fn edit_send_state<'a>(
 /// onto it.
 ///
 /// Returns the updated [`EventTimelineItem`] if the aggregation was applied, or
-/// `None` otherwise.
+/// `None` otherwise, or if that won't show unless our own redaction of the item
+/// gets cancelled.
 pub(crate) fn find_item_and_apply_aggregation(
     aggregations: &Aggregations,
     items: &mut ObservableItemsTransaction<'_>,
@@ -1311,7 +1385,7 @@ pub(crate) fn find_item_and_apply_aggregation(
     aggregation: Aggregation,
     rules: &RoomVersionRules,
 ) -> Option<EventTimelineItem> {
-    if aggregations.is_redacted(&aggregation) {
+    if !aggregations.applies_to(target, &aggregation) {
         trace!("not applying an aggregation that has been redacted");
         return None;
     }
@@ -1322,34 +1396,33 @@ pub(crate) fn find_item_and_apply_aggregation(
     };
 
     let mut cowed = Cow::Borrowed(&*event_item);
-    match aggregation.apply(&mut cowed, rules) {
-        ApplyAggregationResult::UpdatedItem => {
-            trace!("applied aggregation");
-            let new_event_item = cowed.into_owned();
-            let new_item =
-                TimelineItem::new(new_event_item.clone(), event_item.internal_id.to_owned());
-            items.replace(idx, new_item);
-            Some(new_event_item)
-        }
-        ApplyAggregationResult::Edit => {
-            if resolve_edits(aggregations, target, items, &mut cowed) {
-                let new_event_item = cowed.into_owned();
-                let new_item =
-                    TimelineItem::new(new_event_item.clone(), event_item.internal_id.to_owned());
-                items.replace(idx, new_item);
-                return Some(new_event_item);
+    let updated =
+        aggregation.change_item(&mut cowed, rules, |event| match aggregation.apply(event, rules) {
+            ApplyAggregationResult::UpdatedItem => {
+                trace!("applied aggregation");
+                true
             }
-            None
-        }
-        ApplyAggregationResult::LeftItemIntact => {
-            trace!("applying the aggregation had no effect");
-            None
-        }
-        ApplyAggregationResult::Error(err) => {
-            warn!("error when applying aggregation: {err}");
-            None
-        }
+            ApplyAggregationResult::Edit => resolve_edits(aggregations, target, items, event),
+            ApplyAggregationResult::LeftItemIntact => {
+                trace!("applying the aggregation had no effect");
+                false
+            }
+            ApplyAggregationResult::Error(err) => {
+                warn!("error when applying aggregation: {err}");
+                false
+            }
+        });
+
+    if !updated {
+        return None;
     }
+
+    let new_event_item = cowed.into_owned();
+    let new_item = TimelineItem::new(new_event_item.clone(), event_item.internal_id.to_owned());
+    items.replace(idx, new_item);
+
+    (aggregation.is_redaction() || new_event_item.unredacted_item.is_none())
+        .then_some(new_event_item)
 }
 
 /// The result of applying (or unapplying) an aggregation onto a timeline item.

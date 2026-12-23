@@ -160,6 +160,12 @@ pub(super) struct UnredactedEventTimelineItem {
     /// The reactions before redaction.
     reactions: ReactionsByKeyBySender,
 
+    /// Send state of our own pending edits before redaction, if any.
+    edit_send_state: Option<EventSendState>,
+
+    /// The message before our pending edits, if any.
+    unedited_kind: Option<Box<MsgLikeKind>>,
+
     /// JSON of the original event.
     pub(crate) original_json: Option<Raw<AnySyncTimelineEvent>>,
 
@@ -605,6 +611,8 @@ impl EventTimelineItem {
         let unredacted_item = is_local.then(|| UnredactedEventTimelineItem {
             content: self.content.clone(),
             reactions: self.reactions.clone(),
+            edit_send_state: self.edit_send_state.clone(),
+            unedited_kind: self.unedited_kind.clone(),
             original_json: self.original_json().cloned(),
             latest_edit_json: self.latest_edit_json().cloned(),
         });
@@ -656,9 +664,9 @@ impl EventTimelineItem {
             unredacted_item: None,
             redaction_send_state: None,
             redaction_reason: None,
-            edit_send_state: None,
+            edit_send_state: unredacted_item.edit_send_state.clone(),
             reactions: unredacted_item.reactions.clone(),
-            unedited_kind: None,
+            unedited_kind: unredacted_item.unedited_kind.clone(),
             kind,
             is_room_encrypted: self.is_room_encrypted,
         }
