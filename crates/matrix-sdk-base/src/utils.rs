@@ -7,7 +7,9 @@ use ruma::{
         StrippedStateEvent, SyncStateEvent,
         room::{
             create::{StrippedRoomCreateEvent, SyncRoomCreateEvent},
-            member::PossiblyRedactedRoomMemberEventContent,
+            member::{
+                MembershipState, PossiblyRedactedRoomMemberEventContent, SyncRoomMemberEvent,
+            },
         },
     },
     room_version_rules::RedactionRules,
@@ -114,6 +116,31 @@ where
 
 /// A minimal `m.room.member` event.
 pub type MinimalRoomMemberEvent = MinimalStateEvent<PossiblyRedactedRoomMemberEventContent>;
+
+impl MinimalRoomMemberEvent {
+    /// Get the latest profile that a user has set for themselves in a room, as
+    /// of the given member event.
+    ///
+    /// The event of a user who left the room, or who was kicked, usually has no
+    /// profile. Then this is the one from the event it replaced, if the
+    /// homeserver included that.
+    ///
+    /// Returns `None` if the given event doesn't have a profile that the user
+    /// has set themselves.
+    pub fn own_profile(event: &SyncRoomMemberEvent) -> Option<Self> {
+        if *event.membership() != MembershipState::Leave {
+            return (event.sender() == event.state_key()).then(|| event.into());
+        }
+
+        let unsigned = &event.as_original()?.unsigned;
+        let prev_content = unsigned.prev_content.as_ref()?;
+
+        // Nobody else can join or knock on behalf of the user.
+        matches!(prev_content.membership, MembershipState::Join | MembershipState::Knock).then(
+            || Self { content: prev_content.clone(), event_id: unsigned.replaces_state.clone() },
+        )
+    }
+}
 
 impl<C1, C2> From<SyncStateEvent<C1>> for MinimalStateEvent<C2>
 where

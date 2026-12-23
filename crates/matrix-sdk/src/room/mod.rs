@@ -23,6 +23,7 @@ use std::{
     time::Duration,
 };
 
+use as_variant::as_variant;
 use async_stream::stream;
 use eyeball::SharedObservable;
 use futures_core::Stream;
@@ -40,10 +41,11 @@ use matrix_sdk_base::crypto::{
 };
 pub use matrix_sdk_base::store::StoredThreadSubscription;
 use matrix_sdk_base::{
-    ComposerDraft, DmRoomDefinition, EncryptionState, RoomInfoNotableUpdateReasons,
-    RoomMemberships, SendOutsideWasm, StateStoreDataKey, StateStoreDataValue,
+    ComposerDraft, DmRoomDefinition, EncryptionState, MinimalRoomMemberEvent,
+    RoomInfoNotableUpdateReasons, RoomMemberships, SendOutsideWasm, StateStoreDataKey,
+    StateStoreDataValue,
     deserialized_responses::{
-        RawAnySyncOrStrippedState, RawSyncOrStrippedState, SyncOrStrippedState,
+        MemberEvent, RawAnySyncOrStrippedState, RawSyncOrStrippedState, SyncOrStrippedState,
     },
     media::{MediaThumbnailSettings, store::IgnoreMediaRetentionPolicy},
     serde_helpers::extract_relation,
@@ -1256,6 +1258,8 @@ impl Room {
     /// member list isn't synchronized due to member lazy loading. Because of
     /// that it might panic if it isn't run on a tokio thread.
     ///
+    /// It also fetches the profile of a former member, if that's missing.
+    ///
     /// Use [get_member_no_sync()](#method.get_member_no_sync) if you want a
     /// method that doesn't do any requests.
     ///
@@ -1265,7 +1269,84 @@ impl Room {
     ///   store.
     pub async fn get_member(&self, user_id: &UserId) -> Result<Option<RoomMember>> {
         self.sync_members().await?;
-        self.get_member_no_sync(user_id).await
+        let member = self.get_current_or_former_member(user_id).await?;
+
+        if let Some(member) = &member
+            && member.left_without_profile()
+            && let Some(profile) = self.fetch_profile_before_leaving(member.event()).await
+        {
+            self.inner.save_former_member_profile(user_id, profile).await?;
+            return self.get_member_no_sync(user_id).await;
+        }
+
+        Ok(member)
+    }
+
+    /// Get a specific current or former member of this room.
+    ///
+    /// This is the same as [`Room::get_member_no_sync()`], except for those who
+    /// left the room before we first saw them. The state store doesn't know
+    /// which profile they had, so this looks for it in the room's history, in
+    /// the [event cache][`crate::event_cache`].
+    ///
+    /// _Note_: This method will not do any requests either, so members and the
+    /// profiles of former members could be missing.
+    ///
+    /// # Arguments
+    ///
+    /// - `user_id` - The ID of the user to look for.
+    pub async fn get_current_or_former_member(
+        &self,
+        user_id: &UserId,
+    ) -> Result<Option<RoomMember>> {
+        let member = self.get_member_no_sync(user_id).await?;
+
+        let Some(leave_event_id) = member
+            .as_ref()
+            .filter(|member| member.left_without_profile())
+            .and_then(|member| member.event().event_id())
+        else {
+            return Ok(member);
+        };
+
+        let profile = self.find_profile_before_leaving(leave_event_id).await;
+        let member = self.inner.get_member_with_fallback_profile(user_id, profile).await?;
+        Ok(member.map(|member| RoomMember::new(self.client.clone(), member)))
+    }
+
+    /// Find the profile that someone had in this room before they left it, in
+    /// the room's history.
+    ///
+    /// There, the homeserver includes the content of the replaced event, as
+    /// opposed to the same event in the list of the room's members.
+    async fn find_profile_before_leaving(
+        &self,
+        leave_event_id: &EventId,
+    ) -> Option<MinimalRoomMemberEvent> {
+        let (event_cache, _drop_handles) =
+            self.client.event_cache()?.room(self.room_id()).await.ok()?;
+        let event = event_cache.find_event(leave_event_id).await.ok()??;
+        MinimalRoomMemberEvent::own_profile(&event.raw().deserialize_as_unchecked().ok()?)
+    }
+
+    /// Fetch the profile that someone had in this room before they left it.
+    ///
+    /// It's in the event that was replaced by the given one of them leaving,
+    /// which is usually the one of them joining.
+    async fn fetch_profile_before_leaving(
+        &self,
+        leave_event: &MemberEvent,
+    ) -> Option<MinimalRoomMemberEvent> {
+        let leave_event = as_variant!(leave_event, MemberEvent::Sync)?.as_original()?;
+        let replaced_event_id = leave_event.unsigned.replaces_state.as_ref()?;
+
+        let config = Some(RequestConfig::short_retry());
+        let event = self
+            .load_or_fetch_event(replaced_event_id, config)
+            .await
+            .inspect_err(|error| debug!("Failed to fetch a former member's profile: {error}"))
+            .ok()?;
+        MinimalRoomMemberEvent::own_profile(&event.raw().deserialize_as_unchecked().ok()?)
     }
 
     /// Get a specific member of this room.

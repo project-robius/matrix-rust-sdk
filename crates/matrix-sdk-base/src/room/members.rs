@@ -37,7 +37,7 @@ use tracing::debug;
 
 use super::Room;
 use crate::{
-    MinimalRoomMemberEvent, StateStore, StoreError,
+    MinimalRoomMemberEvent, StateChanges, StateStore, StoreError,
     deserialized_responses::{DisplayName, MemberEvent},
     store::{Result as StoreResult, StateStoreExt, ambiguity_map::is_display_name_ambiguous},
 };
@@ -168,6 +168,16 @@ impl Room {
     ///
     /// Async because it can read from storage.
     pub async fn get_member(&self, user_id: &UserId) -> StoreResult<Option<RoomMember>> {
+        self.get_member_with_fallback_profile(user_id, None).await
+    }
+
+    /// Same as [`Self::get_member`], but uses the given profile if the user left
+    /// this room without us knowing the one they had in it.
+    pub async fn get_member_with_fallback_profile(
+        &self,
+        user_id: &UserId,
+        fallback_profile: Option<MinimalRoomMemberEvent>,
+    ) -> StoreResult<Option<RoomMember>> {
         let event = async {
             let Some(raw_event) = self.store.get_member_event(self.room_id(), user_id).await?
             else {
@@ -193,6 +203,9 @@ impl Room {
             return Ok(None);
         };
 
+        let has_left = *event.membership() == MembershipState::Leave;
+        let profile = profile.or(fallback_profile.filter(|_| has_left));
+
         let display_name = event.display_name();
         let room_info = self.member_room_info(slice::from_ref(&display_name)).await?;
 
@@ -204,6 +217,31 @@ impl Room {
             &display_name,
             &room_info,
         )))
+    }
+
+    /// Save the profile that someone had in this room before they left it.
+    ///
+    /// Does nothing if we got to know their profile in the meantime, or if they
+    /// came back.
+    pub async fn save_former_member_profile(
+        &self,
+        user_id: &UserId,
+        profile: MinimalRoomMemberEvent,
+    ) -> StoreResult<()> {
+        let store_guard = self.store.lock().lock().await;
+
+        let member = self.get_member(user_id).await?;
+        if !member.is_some_and(|member| member.left_without_profile()) {
+            return Ok(());
+        }
+
+        let mut changes = StateChanges::default();
+        changes
+            .profiles
+            .entry(self.room_id().to_owned())
+            .or_default()
+            .insert(user_id.to_owned(), profile);
+        self.store.save_changes_with_guard(&store_guard, &changes).await
     }
 
     /// The current `MemberRoomInfo` for this room.
@@ -345,6 +383,18 @@ impl RoomMember {
         } else {
             self.event.avatar_url()
         }
+    }
+
+    /// Whether this user left the room, or was kicked from it, without us
+    /// knowing which profile they had in it.
+    ///
+    /// That's the case if they left before we first saw them, because the event
+    /// of someone leaving a room usually doesn't have their profile.
+    pub fn left_without_profile(&self) -> bool {
+        *self.membership() == MembershipState::Leave
+            && self.profile.is_none()
+            && self.event.displayname_value().is_none()
+            && self.event.avatar_url().is_none()
     }
 
     /// Get the user's status, if any.

@@ -796,7 +796,9 @@ pub struct Profile {
 
 impl Profile {
     pub async fn load(room: &Room, user_id: &UserId) -> Option<Self> {
-        match room.get_member_no_sync(user_id).await {
+        match room.get_current_or_former_member(user_id).await {
+            // Their profile exists, but we'd have to ask the homeserver for it.
+            Ok(Some(member)) if member.left_without_profile() => None,
             Ok(Some(member)) => Some(Profile {
                 display_name: member.display_name().map(ToOwned::to_owned),
                 display_name_ambiguous: member.name_ambiguous(),

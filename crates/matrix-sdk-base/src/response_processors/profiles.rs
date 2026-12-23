@@ -21,6 +21,7 @@ use ruma::{
 };
 
 use super::Context;
+use crate::MinimalRoomMemberEvent;
 
 /// Decide whether the profile must be created, updated or deleted based on the
 /// [`RoomMemberEventContent`].
@@ -34,14 +35,14 @@ pub fn upsert_or_delete(
     // member gets kicked/banned. We don't want to update the profile if the
     // member is leaving the room, as the server may return a dummy empty
     // profile along the leave event. We want to keep the last known profile in
-    // that case.
-    if event.state_key() == event.sender() && *event.membership() != MembershipState::Leave {
+    // that case, which the server may have included as the previous content.
+    if let Some(profile) = MinimalRoomMemberEvent::own_profile(event) {
         context
             .state_changes
             .profiles
             .entry(room_id.to_owned())
             .or_default()
-            .insert(event.sender().to_owned(), event.into());
+            .insert(event.state_key().to_owned(), profile);
     }
 
     if matches!(*event.membership(), MembershipState::Invite | MembershipState::Ban) {
