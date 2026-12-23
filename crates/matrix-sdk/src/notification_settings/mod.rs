@@ -187,6 +187,29 @@ impl NotificationSettings {
         Ok(())
     }
 
+    /// Set the actions of a push rule of any kind.
+    ///
+    /// Unlike [`Self::set_underride_push_rule_actions()`], this doesn't enable
+    /// a disabled rule.
+    pub async fn set_push_rule_actions(
+        &self,
+        kind: RuleKind,
+        rule_id: impl AsRef<str>,
+        actions: Vec<Action>,
+    ) -> Result<(), NotificationSettingsError> {
+        let rules = self.rules.read().await.clone();
+
+        let mut rule_commands = RuleCommands::new(rules.ruleset);
+        rule_commands.set_rule_actions(kind, rule_id.as_ref(), actions)?;
+
+        self.run_server_commands(&rule_commands).await?;
+
+        let rules = &mut *self.rules.write().await;
+        rules.apply(rule_commands);
+
+        Ok(())
+    }
+
     /// Set the default notification mode for a type of room.
     ///
     /// # Arguments
