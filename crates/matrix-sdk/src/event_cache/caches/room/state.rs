@@ -29,7 +29,7 @@ use matrix_sdk_base::{
         ChunkContent, ChunkIdentifierGenerator, LinkedChunkId, OwnedLinkedChunkId, Position,
         Update, lazy_loader,
     },
-    serde_helpers::extract_redaction_target,
+    serde_helpers::{extract_redaction_target, extract_transaction_id},
     sync::Timeline,
 };
 use matrix_sdk_common::executor::spawn;
@@ -711,12 +711,16 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
     where
         I: Iterator<Item = &'i Event>,
     {
-        #[cfg(feature = "e2e-encryption")]
         let room: Option<crate::Room> = self.state.weak_room.get();
+        let mut remote_echoes = Vec::new();
 
         for event in events {
             // Handle redaction.
             self.maybe_apply_new_redaction(event).await?;
+
+            if let Some(transaction_id) = extract_transaction_id(event.raw()) {
+                remote_echoes.push((transaction_id, event.raw().clone()));
+            }
 
             #[cfg_attr(not(feature = "e2e-encryption"), allow(unused_mut))]
             if let Some(mut bundled_thread) = event.bundled_latest_thread_event() {
@@ -736,6 +740,13 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
                     self.save_events([bundled_thread]).await?;
                 }
             }
+        }
+
+        // The send queue may not know yet that the server received these.
+        if !remote_echoes.is_empty()
+            && let Some(room) = &room
+        {
+            room.send_queue().handle_remote_echoes(remote_echoes);
         }
 
         self.update_read_receipts(receipt_event, &[]).await?;

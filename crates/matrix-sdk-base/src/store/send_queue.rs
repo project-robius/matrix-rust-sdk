@@ -263,6 +263,9 @@ pub enum DependentQueuedRequestKind {
     /// The event should be redacted/aborted/removed, with a reason applied to
     /// the redaction if the event was sent by the time the abort was processed
     /// and must be redacted server-side.
+    ///
+    /// This stays for a while after the event was removed, in case it turns out
+    /// that the server received the event nonetheless.
     RedactEventWithReason {
         /// Reason for the redaction, if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]

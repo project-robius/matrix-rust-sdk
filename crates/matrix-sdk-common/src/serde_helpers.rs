@@ -16,7 +16,7 @@
 //! to access some fields.
 
 use ruma::{
-    MilliSecondsSinceUnixEpoch, OwnedEventId, UInt,
+    MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedTransactionId, UInt,
     events::{
         AnyMessageLikeEventContent, AnySyncMessageLikeEvent, AnySyncTimelineEvent,
         MessageLikeEventType,
@@ -70,6 +70,19 @@ pub fn extract_thread_root_from_content(
 /// during deserialization.
 pub fn extract_thread_root(event: &Raw<AnySyncTimelineEvent>) -> Option<OwnedEventId> {
     extract_thread_root_from_content(event.get_field("content").ok().flatten()?)
+}
+
+/// Try to extract the transaction id that this device sent the event with.
+///
+/// Returns `None` if it was sent by another device or user, or if there was an
+/// issue during deserialization.
+pub fn extract_transaction_id(event: &Raw<AnySyncTimelineEvent>) -> Option<OwnedTransactionId> {
+    #[derive(Deserialize)]
+    struct Unsigned {
+        transaction_id: Option<OwnedTransactionId>,
+    }
+
+    event.get_field::<Unsigned>("unsigned").ok().flatten()?.transaction_id
 }
 
 /// Try to extract the type and target of a relation, from a raw timeline event,

@@ -163,17 +163,24 @@ use matrix_sdk_base::{
     },
     task_monitor::BackgroundTaskHandle,
 };
-use matrix_sdk_common::{boxed_into_future, locks::Mutex as SyncMutex};
+use matrix_sdk_common::{
+    boxed_into_future, executor::spawn, locks::Mutex as SyncMutex,
+    serde_helpers::extract_transaction_id,
+};
 use mime::Mime;
 #[cfg(feature = "unstable-msc4354")]
 use ruma::events::sticky::StickyDurationMs;
 use ruma::{
     EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedTransactionId, RoomId,
     TransactionId, UInt, UserId,
-    api::{client::redact::redact_event, error::ErrorKind},
+    api::{
+        client::{message::get_message_events, redact::redact_event},
+        error::ErrorKind,
+    },
     assign,
     events::{
-        AnyMessageLikeEventContent, Mentions, MessageLikeEventContent as _, TimelineEventType,
+        AnyMessageLikeEventContent, AnySyncTimelineEvent, Mentions, MessageLikeEventContent as _,
+        TimelineEventType,
         reaction::ReactionEventContent,
         relation::Annotation,
         room::{
@@ -182,6 +189,7 @@ use ruma::{
         },
     },
     serde::Raw,
+    uint,
 };
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, broadcast, oneshot};
 use tracing::{debug, error, info, instrument, trace, warn};
@@ -205,9 +213,15 @@ pub use progress::AbstractProgress;
 /// failed against the state store.
 const STORE_ERROR_BACKOFF: Duration = Duration::from_millis(250);
 
-/// How long each try to send a redaction can take. There's next to nothing to
-/// transfer, so this is shorter than for other requests.
-const REDACTION_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long each try to send a redaction, or to look for a cancelled event, can
+/// take. There's not much to transfer, so this is shorter than for other
+/// requests.
+const SHORT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long to look out for a cancelled event that the server may have received
+/// nonetheless. By then, this device has most likely seen everything that was
+/// sent to the room at that time.
+const CANCELLED_EVENT_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// A client-wide send queue, for all the rooms known by a client.
 pub struct SendQueue {
@@ -895,6 +909,7 @@ impl RoomSendQueue {
                     debug!(txn_id = %txn_id, "a cancelled event couldn't be sent: {err}");
                 }
 
+                Self::look_for_cancelled_events(&room, &queue).await;
                 queue.mark_as_not_being_sent(&txn_id).await;
                 continue;
             }
@@ -1116,7 +1131,7 @@ impl RoomSendQueue {
 
                     queue.mark_as_not_being_sent(&txn_id).await;
 
-                    match queue.cancel_event(&txn_id, None).await {
+                    match queue.remove_event(&txn_id).await {
                         Ok(true) => send_update(
                             &global_update_sender,
                             &update_sender,
@@ -1401,7 +1416,7 @@ impl RoomSendQueue {
                     .client
                     .send(redaction)
                     .with_request_config(
-                        RequestConfig::short_retry().timeout(REDACTION_REQUEST_TIMEOUT),
+                        RequestConfig::short_retry().timeout(SHORT_REQUEST_TIMEOUT),
                     )
                     .await?;
 
@@ -1429,6 +1444,64 @@ impl RoomSendQueue {
         if enabled {
             self.inner.notifier.notify_one();
         }
+    }
+
+    /// Looks for cancelled events among the latest ones of the room, since the
+    /// server may have received them although there was no response.
+    ///
+    /// They'd also show up in the next sync, but there might not be one soon,
+    /// e.g. if the app is in the background.
+    async fn look_for_cancelled_events(room: &Room, queue: &QueueStorage) {
+        let request = assign!(
+            get_message_events::v3::Request::backward(room.room_id().to_owned()),
+            { limit: uint!(50) }
+        );
+        let response = room
+            .client
+            .send(request)
+            .with_request_config(RequestConfig::short_retry().timeout(SHORT_REQUEST_TIMEOUT))
+            .await;
+
+        let events = match response {
+            Ok(response) => response.chunk,
+            Err(err) => {
+                debug!("couldn't look for cancelled events: {err}");
+                return;
+            }
+        };
+
+        let events = events
+            .into_iter()
+            .map(Raw::cast)
+            .filter_map(|event| Some((extract_transaction_id(&event)?, event)))
+            .collect();
+
+        if let Err(err) = queue.mark_cancelled_events_as_sent(events).await {
+            warn!("error when looking for cancelled events: {err}");
+        }
+    }
+
+    /// Handle events that came back from the server, along with the transaction
+    /// ids they were sent with.
+    ///
+    /// Those that were cancelled have been sent nonetheless, so they'll be
+    /// redacted.
+    pub(crate) fn handle_remote_echoes(
+        &self,
+        events: Vec<(OwnedTransactionId, Raw<AnySyncTimelineEvent>)>,
+    ) {
+        let this = self.clone();
+
+        // The event cache calls this while it's locked. The queue uses the event
+        // cache while the queue is locked, so waiting for that here could be a
+        // deadlock.
+        spawn(async move {
+            match this.inner.queue.mark_cancelled_events_as_sent(events).await {
+                Ok(true) => this.inner.notifier.notify_one(),
+                Ok(false) => {}
+                Err(err) => warn!("error when looking for cancelled events: {err}"),
+            }
+        });
     }
 
     /// Send an update on the room send queue channel, and on the global send
@@ -1903,13 +1976,24 @@ impl QueueStorage {
     ) -> Result<bool, RoomSendQueueStorageError> {
         let mut guard = self.store.lock().await;
         let client = guard.client()?;
+        let store = client.state_store();
 
-        if let Some(being_sent) =
-            guard.being_sent.as_mut().filter(|info| info.transaction_id == transaction_id)
-        {
+        let being_sent =
+            guard.being_sent.as_mut().filter(|info| info.transaction_id == transaction_id);
+
+        // Even if it's not being sent now, the server may have received the
+        // event in an earlier try, whose response was lost. Only a wedged event
+        // was refused.
+        let may_be_sent = being_sent.is_some()
+            || store.load_send_queue_requests(&self.room_id).await?.iter().any(|request| {
+                request.transaction_id == transaction_id
+                    && request.as_event().is_some()
+                    && !request.is_wedged()
+            });
+
+        if may_be_sent {
             // Save the intent to redact the event.
-            client
-                .state_store()
+            store
                 .save_dependent_queued_request(
                     &self.room_id,
                     transaction_id,
@@ -1918,19 +2002,79 @@ impl QueueStorage {
                     DependentQueuedRequestKind::RedactEventWithReason { reason },
                 )
                 .await?;
+        }
 
+        self.thumbnail_file_sizes.lock().remove(transaction_id);
+
+        if let Some(being_sent) = being_sent {
             // If this can still be stopped, there will be nothing to redact.
             being_sent.cancel();
 
             return Ok(true);
         }
 
-        let removed =
-            client.state_store().remove_send_queue_request(&self.room_id, transaction_id).await?;
+        Ok(store.remove_send_queue_request(&self.room_id, transaction_id).await?)
+    }
 
-        self.thumbnail_file_sizes.lock().remove(transaction_id);
+    /// Removes an event from the queue that doesn't have to be sent anymore.
+    ///
+    /// Returns false if it isn't in the queue.
+    async fn remove_event(
+        &self,
+        transaction_id: &TransactionId,
+    ) -> Result<bool, RoomSendQueueStorageError> {
+        Ok(self
+            .store
+            .lock()
+            .await
+            .client()?
+            .state_store()
+            .remove_send_queue_request(&self.room_id, transaction_id)
+            .await?)
+    }
 
-        Ok(removed)
+    /// Marks the cancelled events among the given ones as sent, since they came
+    /// back from the server with the transaction ids they were sent with.
+    ///
+    /// Returns whether there are any.
+    async fn mark_cancelled_events_as_sent(
+        &self,
+        events: Vec<(OwnedTransactionId, Raw<AnySyncTimelineEvent>)>,
+    ) -> Result<bool, RoomSendQueueStorageError> {
+        // Keep the lock until we're done touching the storage.
+        let guard = self.store.lock().await;
+        let client = guard.client()?;
+        let store = client.state_store();
+
+        let dependent_requests = store.load_dependent_queued_requests(&self.room_id).await?;
+        let mut found_any = false;
+
+        for (transaction_id, event) in events {
+            if !is_cancelled(&dependent_requests, &transaction_id) {
+                continue;
+            }
+
+            let (Ok(Some(event_id)), Ok(Some(content)), Ok(Some(event_type))) =
+                (event.get_field("event_id"), event.get_field("content"), event.get_field("type"))
+            else {
+                warn!(%transaction_id, "a cancelled event was sent, but it's malformed");
+                continue;
+            };
+
+            debug!(%transaction_id, %event_id, "a cancelled event was sent nonetheless");
+
+            store
+                .mark_dependent_queued_requests_as_ready(
+                    &self.room_id,
+                    &transaction_id,
+                    SentRequestKey::Event { event_id, event: content, event_type },
+                )
+                .await?;
+
+            found_any = true;
+        }
+
+        Ok(found_any)
     }
 
     /// See the [`is_cancelled`] function.
@@ -2744,68 +2888,73 @@ impl QueueStorage {
             }
 
             DependentQueuedRequestKind::RedactEventWithReason { reason } => {
-                if let Some(parent_key) = parent_key {
-                    let Some(event_id) = parent_key.into_event_id() else {
-                        return Err(RoomSendQueueError::StorageError(
-                            RoomSendQueueStorageError::InvalidParentKey,
-                        ));
-                    };
+                // If sending the parent event failed, it's still in the queue.
+                let parent_transaction_id = dependent_request.parent_transaction_id;
+                let removed = store
+                    .remove_send_queue_request(&self.room_id, &parent_transaction_id)
+                    .await
+                    .map_err(RoomSendQueueStorageError::StateStoreError)?;
 
-                    // The parent event has been sent; queue its redaction.
-                    let room = client
-                        .get_room(&self.room_id)
-                        .ok_or(RoomSendQueueError::RoomDisappeared)?;
-
-                    let transaction_id =
-                        OwnedTransactionId::from(dependent_request.own_transaction_id);
-                    store
-                        .save_send_queue_request(
-                            &self.room_id,
-                            transaction_id.clone(),
-                            dependent_request.created_at,
-                            QueuedRequestKind::Redaction {
-                                redacts: event_id.clone(),
-                                reason: reason.clone(),
-                            },
-                            Self::HIGH_PRIORITY,
-                        )
-                        .await
-                        .map_err(RoomSendQueueStorageError::StateStoreError)?;
-
-                    // So far, observers think that the event is gone. Its
-                    // redaction may take a while, so tell them about that.
-                    new_updates.push(RoomSendQueueUpdate::NewLocalEvent(LocalEcho {
-                        transaction_id: transaction_id.clone(),
-                        content: LocalEchoContent::Redaction {
-                            redacts: event_id,
-                            reason,
-                            send_handle: SendHandle {
-                                room: room.send_queue(),
-                                transaction_id,
-                                media_handles: vec![],
-                                created_at: dependent_request.created_at,
-                            },
-                            send_error: None,
-                        },
-                    }));
-                } else {
-                    // The parent event is still local (sending must have
-                    // failed); redact the local echo.
-                    let transaction_id = dependent_request.parent_transaction_id;
-                    let removed = store
-                        .remove_send_queue_request(&self.room_id, &transaction_id)
-                        .await
-                        .map_err(RoomSendQueueStorageError::StateStoreError)?;
-
-                    if removed {
-                        // Observers know that it's cancelled, but not that the
-                        // queue is done with it.
-                        new_updates
-                            .push(RoomSendQueueUpdate::CancelledLocalEvent { transaction_id });
-                    } else {
-                        warn!("missing local echo upon dependent redact");
-                    }
+                if removed {
+                    // Observers know that it's cancelled, but not that the queue
+                    // is done with it.
+                    new_updates.push(RoomSendQueueUpdate::CancelledLocalEvent {
+                        transaction_id: parent_transaction_id,
+                    });
                 }
+
+                let Some(parent_key) = parent_key else {
+                    // The server may have received the parent event nonetheless,
+                    // so look out for it.
+                    let age = dependent_request
+                        .created_at
+                        .to_system_time()
+                        .and_then(|created_at| created_at.elapsed().ok());
+
+                    return Ok(age.is_some_and(|age| age > CANCELLED_EVENT_MAX_AGE));
+                };
+
+                let Some(event_id) = parent_key.into_event_id() else {
+                    return Err(RoomSendQueueError::StorageError(
+                        RoomSendQueueStorageError::InvalidParentKey,
+                    ));
+                };
+
+                // The parent event has been sent; queue its redaction.
+                let room =
+                    client.get_room(&self.room_id).ok_or(RoomSendQueueError::RoomDisappeared)?;
+
+                let transaction_id = OwnedTransactionId::from(dependent_request.own_transaction_id);
+                store
+                    .save_send_queue_request(
+                        &self.room_id,
+                        transaction_id.clone(),
+                        dependent_request.created_at,
+                        QueuedRequestKind::Redaction {
+                            redacts: event_id.clone(),
+                            reason: reason.clone(),
+                        },
+                        Self::HIGH_PRIORITY,
+                    )
+                    .await
+                    .map_err(RoomSendQueueStorageError::StateStoreError)?;
+
+                // So far, observers think that the event is gone. Its redaction
+                // may take a while, so tell them about that.
+                new_updates.push(RoomSendQueueUpdate::NewLocalEvent(LocalEcho {
+                    transaction_id: transaction_id.clone(),
+                    content: LocalEchoContent::Redaction {
+                        redacts: event_id,
+                        reason,
+                        send_handle: SendHandle {
+                            room: room.send_queue(),
+                            transaction_id,
+                            media_handles: vec![],
+                            created_at: dependent_request.created_at,
+                        },
+                        send_error: None,
+                    },
+                }));
             }
 
             DependentQueuedRequestKind::ReactEvent { key } => {
