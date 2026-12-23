@@ -170,7 +170,8 @@ use ruma::events::sticky::StickyDurationMs;
 use ruma::{
     EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedTransactionId, RoomId,
     TransactionId, UInt, UserId,
-    api::error::ErrorKind,
+    api::{client::redact::redact_event, error::ErrorKind},
+    assign,
     events::{
         AnyMessageLikeEventContent, Mentions, MessageLikeEventContent as _, TimelineEventType,
         reaction::ReactionEventContent,
@@ -203,6 +204,10 @@ pub use progress::AbstractProgress;
 /// How long to wait before retrying, when loading the next request to send
 /// failed against the state store.
 const STORE_ERROR_BACKOFF: Duration = Duration::from_millis(250);
+
+/// How long each try to send a redaction can take. There's next to nothing to
+/// transfer, so this is shorter than for other requests.
+const REDACTION_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A client-wide send queue, for all the rooms known by a client.
 pub struct SendQueue {
@@ -1361,8 +1366,23 @@ impl RoomSendQueue {
             }
 
             QueuedRequestKind::Redaction { redacts, reason } => {
+                let redaction = assign!(
+                    redact_event::v3::Request::new(
+                        room.room_id().to_owned(),
+                        redacts.clone(),
+                        request.transaction_id.clone(),
+                    ),
+                    { reason: reason.clone() }
+                );
+
+                // Everything else in the queue waits for this request, so report a failure
+                // instead of retrying for up to 15 minutes, which is the default.
                 let result = room
-                    .redact(&redacts, reason.as_deref(), Some(request.transaction_id.clone()))
+                    .client
+                    .send(redaction)
+                    .with_request_config(
+                        RequestConfig::short_retry().timeout(REDACTION_REQUEST_TIMEOUT),
+                    )
                     .await?;
 
                 trace!(txn_id = %request.transaction_id, event_id = %result.event_id, "redaction successfully sent");
