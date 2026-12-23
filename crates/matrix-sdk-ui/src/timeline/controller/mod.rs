@@ -1219,46 +1219,6 @@ impl<P: RoomDataProvider> TimelineController<P> {
         });
     }
 
-    pub(super) async fn update_missing_sender_profiles(&self) {
-        trace!("Updating missing sender profiles");
-
-        let mut state = self.state.write().await;
-        let mut entries = state.items.entries();
-        while let Some(mut entry) = entries.next() {
-            let Some(event_item) = entry.as_event() else { continue };
-            let event_id = event_item.event_id().map(debug);
-            let transaction_id = event_item.transaction_id().map(debug);
-
-            if event_item.sender_profile().is_ready() {
-                trace!(event_id, transaction_id, "Profile already set");
-                continue;
-            }
-
-            match self.room_data_provider.profile_from_user_id(event_item.sender()).await {
-                Some(profile) => {
-                    trace!(event_id, transaction_id, "Adding profile");
-                    let updated_item =
-                        event_item.with_sender_profile(TimelineDetails::Ready(profile));
-                    let new_item = entry.with_kind(updated_item);
-                    ObservableItemsEntry::replace(&mut entry, new_item);
-                }
-                None => {
-                    if !event_item.sender_profile().is_unavailable() {
-                        trace!(event_id, transaction_id, "Marking profile unavailable");
-                        let updated_item =
-                            event_item.with_sender_profile(TimelineDetails::Unavailable);
-                        let new_item = entry.with_kind(updated_item);
-                        ObservableItemsEntry::replace(&mut entry, new_item);
-                    } else {
-                        debug!(event_id, transaction_id, "Profile already marked unavailable");
-                    }
-                }
-            }
-        }
-
-        trace!("Done updating missing sender profiles");
-    }
-
     /// Update the profiles of the given senders, or of all senders if `None`,
     /// even if they are ready.
     pub(super) async fn force_update_sender_profiles(
