@@ -20,7 +20,7 @@ use futures_util::future::join_all;
 use imbl::Vector;
 use itertools::Itertools;
 use matrix_sdk::{
-    Client, Error, RoomState, locks::Mutex, paginators::PaginationToken,
+    Client, Error, Room, RoomState, locks::Mutex, paginators::PaginationToken,
     task_monitor::BackgroundTaskHandle,
 };
 use ruma::{
@@ -32,7 +32,7 @@ use ruma::{
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{error, warn};
 
-use crate::spaces::SpaceRoom;
+use crate::spaces::{SpaceRoom, room::may_have_missing_members};
 
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -154,21 +154,10 @@ impl SpaceRoomList {
                                         .find_position(|room| &room.room_id == updated_room_id)
                                         && let Some(updated_room) = client.get_room(updated_room_id)
                                     {
-                                        let mut updated_space_room = SpaceRoom::new_from_known(
-                                            &updated_room,
-                                            room.children_count,
-                                        )
-                                        .await;
-                                        // Only the space knows these, not the room itself.
-                                        updated_space_room.via = room.via.clone();
-                                        updated_space_room.suggested = room.suggested;
-                                        // The room's own member count is only up to date while
-                                        // we're in it.
-                                        if updated_room.state() != RoomState::Joined {
-                                            updated_space_room.num_joined_members =
-                                                room.num_joined_members;
-                                        }
+                                        let updated_space_room =
+                                            Self::update_space_room(room, &updated_room).await;
                                         mutable_rooms.set(position, updated_space_room);
+                                        Self::fetch_missing_members(&rooms, updated_room);
                                     }
                                 }
                             }
@@ -196,12 +185,14 @@ impl SpaceRoomList {
                     let client = client.clone();
                     let space_id = space_id.clone();
                     let space_observable = space_observable.clone();
+                    let rooms = rooms.clone();
                     async move {
                         while subscriber.next().await.is_some() {
                             if let Some(room) = client.get_room(&space_id) {
                                 space_observable.set(Some(
                                     SpaceRoom::new_from_known(&room, children_count).await,
                                 ));
+                                Self::fetch_missing_members(&rooms, room);
                             }
                         }
                     }
@@ -218,6 +209,10 @@ impl SpaceRoomList {
 
         space_observable.set(space_room);
 
+        if let Some(space) = client.get_room(&space_id) {
+            Self::fetch_missing_members(&rooms, space);
+        }
+
         Self {
             client,
             space_id,
@@ -231,6 +226,54 @@ impl SpaceRoomList {
             _space_update_handle: space_update_handle,
             _room_update_handle: room_update_handle,
         }
+    }
+
+    /// Returns a listed room, updated with what we know about it by now.
+    async fn update_space_room(space_room: &SpaceRoom, room: &Room) -> SpaceRoom {
+        let mut updated_space_room =
+            SpaceRoom::new_from_known(room, space_room.children_count).await;
+
+        // Only the space knows these, not the room itself.
+        updated_space_room.via = space_room.via.clone();
+        updated_space_room.suggested = space_room.suggested;
+
+        // If we aren't told how many members there are now, we do know whether we're
+        // one of them ourselves.
+        let was_joined = space_room.state == Some(RoomState::Joined);
+        let is_joined = room.state() == RoomState::Joined;
+        if !is_joined || updated_space_room.num_joined_members == 0 {
+            updated_space_room.num_joined_members = (space_room.num_joined_members
+                + u64::from(is_joined))
+            .saturating_sub(u64::from(was_joined));
+        }
+
+        updated_space_room
+    }
+
+    /// Fetches all the members of a room if we may not know all of them, which
+    /// corrects its member count. Then updates that room if it's a listed one.
+    fn fetch_missing_members(rooms: &Arc<AsyncMutex<ObservableVector<SpaceRoom>>>, room: Room) {
+        if !may_have_missing_members(&room) {
+            return;
+        }
+
+        let rooms = rooms.clone();
+        let client = room.client();
+        client.task_monitor().spawn_finite_task("space_room_list::fetch_members", async move {
+            if let Err(error) = room.sync_members().await {
+                warn!(room_id = ?room.room_id(), "failed to fetch the room's members: {error}");
+                return;
+            }
+
+            let mut rooms = rooms.lock().await;
+            if let Some((position, space_room)) = rooms
+                .clone()
+                .iter()
+                .find_position(|space_room| space_room.room_id == room.room_id())
+            {
+                rooms.set(position, Self::update_space_room(space_room, &room).await);
+            }
+        });
     }
 
     /// Returns the space of the room list if known.
@@ -362,7 +405,12 @@ impl SpaceRoomList {
                 .await
                 .into_iter()
                 .sorted_by(|a, b| Self::compare_rooms(a, b, &children_state))
-                .for_each(|room| rooms.push_back(room));
+                .for_each(|room| {
+                    if let Some(known_room) = self.client.get_room(&room.room_id) {
+                        Self::fetch_missing_members(&self.rooms, known_room);
+                    }
+                    rooms.push_back(room);
+                });
 
                 self.pagination_state.set(SpaceRoomListPaginationState::Idle {
                     end_reached: result.next_batch.is_none(),

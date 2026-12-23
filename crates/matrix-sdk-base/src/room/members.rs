@@ -53,15 +53,24 @@ impl Room {
         self.info.read().members_synced
     }
 
+    /// Check if the room has had its members fully synced at least once since
+    /// we joined it.
+    ///
+    /// Unlike [`Room::are_members_synced`], this stays true if some members
+    /// might be missing again, e.g., after a gap in the sync. Until it's true,
+    /// the room might have more members than [`Room::joined_members_count`]
+    /// says, as our homeserver might not have known all of them yet.
+    pub fn were_members_synced(&self) -> bool {
+        self.info.read().were_members_synced()
+    }
+
     /// Mark this Room as holding all member information.
     ///
     /// Useful in tests if we want to persuade the Room not to sync when asked
     /// about its members.
     #[cfg(feature = "testing")]
     pub fn mark_members_synced(&self) {
-        self.info.update(|info| {
-            info.members_synced = true;
-        });
+        self.info.update(|info| info.mark_members_synced());
     }
 
     /// Mark this Room as still missing member information.

@@ -45,7 +45,7 @@ use ruma::DeviceId;
 #[cfg(feature = "unstable-msc4536")]
 use ruma::MilliSecondsSinceUnixEpoch;
 #[cfg(feature = "e2e-encryption")]
-use ruma::events::room::{history_visibility::HistoryVisibility, member::MembershipState};
+use ruma::events::room::history_visibility::HistoryVisibility;
 use ruma::{
     OwnedRoomId, OwnedUserId, RoomId, UserId,
     api::client::{self as api, sync::sync_events::msc4186},
@@ -53,7 +53,7 @@ use ruma::{
         AnyRoomAccountDataEvent, AnySyncEphemeralRoomEvent, StateEvent, StateEventType,
         ignored_user_list::IgnoredUserListEventContent,
         push_rules::{PushRulesEvent, PushRulesEventContent},
-        room::member::SyncRoomMemberEvent,
+        room::member::{MembershipState, SyncRoomMemberEvent},
     },
     profile::UserProfileUpdate,
     push::Ruleset,
@@ -941,6 +941,8 @@ impl BaseClient {
         let mut user_ids = BTreeSet::new();
 
         let mut ambiguity_map: HashMap<DisplayName, BTreeSet<OwnedUserId>> = Default::default();
+        let mut joined_member_count = 0;
+        let mut invited_member_count = 0;
 
         for raw_event in &response.chunk {
             let member = match raw_event.deserialize() {
@@ -961,6 +963,12 @@ impl BaseClient {
             // events here potentially races with the sync. See [#1205].
             //
             // [#1205]: https://github.com/matrix-org/matrix-rust-sdk/issues/1205
+
+            match member.membership() {
+                MembershipState::Join => joined_member_count += 1,
+                MembershipState::Invite => invited_member_count += 1,
+                _ => (),
+            }
 
             #[cfg(feature = "e2e-encryption")]
             match member.membership() {
@@ -1009,6 +1017,12 @@ impl BaseClient {
 
             let mut room_info = room.clone_info();
             room_info.mark_members_synced();
+            // The counts from the sync are too low if the homeserver sent them before
+            // it knew all the members, right after it joined the room.
+            if joined_member_count > room_info.joined_members_count() {
+                room_info.update_joined_member_count(joined_member_count);
+                room_info.update_invited_member_count(invited_member_count);
+            }
             context.state_changes.add_room(room_info);
 
             processors::changes::save_and_apply(
