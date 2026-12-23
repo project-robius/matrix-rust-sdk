@@ -23,6 +23,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     fmt,
     ops::Deref,
+    slice::from_ref,
 };
 
 use eyeball::{SharedObservable, Subscriber};
@@ -49,13 +50,14 @@ use ruma::{
     OwnedRoomId, OwnedUserId, RoomId, UserId,
     api::client::{self as api, sync::sync_events::msc4186},
     events::{
-        StateEvent, StateEventType,
+        AnyRoomAccountDataEvent, AnySyncEphemeralRoomEvent, StateEvent, StateEventType,
         ignored_user_list::IgnoredUserListEventContent,
         push_rules::{PushRulesEvent, PushRulesEventContent},
         room::member::SyncRoomMemberEvent,
     },
     profile::UserProfileUpdate,
     push::Ruleset,
+    serde::Raw,
 };
 use tokio::sync::{Mutex, MutexGuard, broadcast};
 #[cfg(feature = "e2e-encryption")]
@@ -1220,6 +1222,30 @@ impl BaseClient {
         &self,
     ) -> broadcast::Receiver<BTreeSet<OwnedUserId>> {
         self.global_profile_updates_sender.subscribe()
+    }
+
+    /// Our own user's read receipts or account data in a room have been updated.
+    ///
+    /// Updates the internal and cached state accordingly, so the change is
+    /// observable before the next sync reflects it.
+    pub async fn own_room_data_updated(
+        &self,
+        room_id: &RoomId,
+        receipts: &[Raw<AnySyncEphemeralRoomEvent>],
+        account_data: &[Raw<AnyRoomAccountDataEvent>],
+    ) -> Result<()> {
+        let state_store_guard = self.state_store_lock().lock().await;
+
+        // The `StateChanges` only take one receipt event per room.
+        for receipt in receipts {
+            let mut context = Context::default();
+            processors::ephemeral_events::dispatch(&mut context, from_ref(receipt), room_id);
+            processors::changes::save_only(context, &self.state_store, &state_store_guard).await?;
+        }
+
+        let mut context = Context::default();
+        processors::account_data::for_room(&mut context, room_id, account_data, &self.state_store);
+        processors::changes::save_only(context, &self.state_store, &state_store_guard).await
     }
 
     /// Our own global profile has been updated.

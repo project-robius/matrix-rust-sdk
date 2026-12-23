@@ -48,6 +48,7 @@ use matrix_sdk_base::{
     media::{MediaThumbnailSettings, store::IgnoreMediaRetentionPolicy},
     serde_helpers::extract_relation,
     store::{StateStoreExt, ThreadSubscriptionStatus},
+    sync::{JoinedRoomUpdate, RoomUpdates},
 };
 #[cfg(feature = "e2e-encryption")]
 use matrix_sdk_base::{crypto::RoomEventDecryptionResult, deserialized_responses::EncryptionInfo};
@@ -73,8 +74,9 @@ use ruma::events::{
     AnySyncTimelineEvent, SyncMessageLikeEvent, room::encrypted::OriginalSyncRoomEncryptedEvent,
 };
 use ruma::{
-    EventId, Int, MatrixToUri, MatrixUri, MxcUri, OwnedEventId, OwnedRoomId, OwnedServerName,
-    OwnedTransactionId, OwnedUserId, RoomId, TransactionId, UInt, UserId,
+    EventId, Int, MatrixToUri, MatrixUri, MilliSecondsSinceUnixEpoch, MxcUri, OwnedEventId,
+    OwnedRoomId, OwnedServerName, OwnedTransactionId, OwnedUserId, RoomId, TransactionId, UInt,
+    UserId,
     api::{
         client::{
             config::{set_global_account_data, set_room_account_data},
@@ -110,12 +112,12 @@ use ruma::{
         Mentions, MessageLikeEventContent, OriginalSyncStateEvent, RedactContent,
         RedactedStateEventContent, RoomAccountDataEvent, RoomAccountDataEventContent,
         RoomAccountDataEventType, StateEventContent, StateEventType, StaticEventContent,
-        StaticStateEventContent, SyncStateEvent,
+        StaticStateEventContent, SyncEphemeralRoomEvent, SyncStateEvent,
         beacon::BeaconEventContent,
         beacon_info::BeaconInfoEventContent,
         direct::DirectEventContent,
         marked_unread::MarkedUnreadEventContent,
-        receipt::{Receipt, ReceiptThread, ReceiptType},
+        receipt::{Receipt, ReceiptEventContent, ReceiptThread, ReceiptType},
         relation::RelationType,
         room::{
             ImageInfo, MediaSource, ThumbnailInfo,
@@ -2317,6 +2319,63 @@ impl Room {
                 Ok(())
             })
             .await
+    }
+
+    /// Apply changes to our own user's read receipts and account data in this
+    /// room right away, as if a sync had brought them.
+    ///
+    /// This doesn't send them. It's for changes that may take a while to reach
+    /// the homeserver, e.g. because there's no connection: whatever depends on
+    /// them, like the unread counts and the timelines, follows at once, and
+    /// it's all still there after a restart.
+    ///
+    /// A sync that brings an older state of what changed undoes that change,
+    /// until the homeserver has it too.
+    ///
+    /// # Arguments
+    ///
+    /// - `receipts` - The type, the thread and the event of each read receipt.
+    ///
+    /// - `account_data` - The new content of each changed account data event.
+    #[instrument(skip_all, fields(room_id = ?self.room_id()))]
+    pub async fn apply_own_changes(
+        &self,
+        receipts: Vec<(ReceiptType, ReceiptThread, OwnedEventId)>,
+        account_data: Vec<AnyRoomAccountDataEventContent>,
+    ) -> Result<()> {
+        let ephemeral = receipts
+            .into_iter()
+            .map(|(receipt_type, thread, event_id)| {
+                let receipt =
+                    assign!(Receipt::new(MilliSecondsSinceUnixEpoch::now()), { thread });
+                let receipts = BTreeMap::from([(
+                    receipt_type,
+                    BTreeMap::from([(self.own_user_id().to_owned(), receipt)]),
+                )]);
+                let content = ReceiptEventContent::from_iter([(event_id, receipts)]);
+                Ok(Raw::new(&SyncEphemeralRoomEvent::new(content))?.cast_unchecked())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let account_data = account_data
+            .into_iter()
+            .map(|content| Ok(Raw::new(&RoomAccountDataEvent::new(content))?.cast_unchecked()))
+            .collect::<Result<Vec<_>>>()?;
+
+        self.client
+            .base_client()
+            .own_room_data_updated(self.room_id(), &ephemeral, &account_data)
+            .await?;
+
+        if let Some(event_cache) = self.client.event_cache() {
+            let update =
+                assign!(JoinedRoomUpdate::default(), { ephemeral, account_data });
+            let updates = assign!(RoomUpdates::default(), {
+                joined: BTreeMap::from([(self.room_id().to_owned(), update)]),
+            });
+            event_cache.handle_room_updates(updates).await?;
+        }
+
+        Ok(())
     }
 
     /// Send a request to set multiple receipts at once.
