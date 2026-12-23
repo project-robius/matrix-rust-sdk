@@ -20,8 +20,8 @@ use ruma::EventId;
 #[cfg(doc)]
 use super::controller::TimelineMetadata;
 use super::{
-    EventTimelineItem, ReactionsByKeyBySender, TimelineEventItemId, TimelineItem,
-    event_item::EventTimelineItemKind, item::TimelineUniqueId,
+    EventTimelineItem, TimelineEventItemId, TimelineItem, event_item::EventTimelineItemKind,
+    item::TimelineUniqueId,
 };
 
 pub(super) struct EventTimelineItemWithId<'a> {
@@ -34,12 +34,6 @@ impl EventTimelineItemWithId<'_> {
     /// Create a clone of the underlying [`TimelineItem`] with the given kind.
     pub fn with_inner_kind(&self, kind: impl Into<EventTimelineItemKind>) -> Arc<TimelineItem> {
         TimelineItem::new(self.inner.with_kind(kind), self.internal_id.clone())
-    }
-
-    /// Create a clone of the underlying [`TimelineItem`] with the given
-    /// reactions.
-    pub fn with_reactions(&self, reactions: ReactionsByKeyBySender) -> Arc<TimelineItem> {
-        TimelineItem::new(self.inner.with_reactions(reactions), self.internal_id.clone())
     }
 }
 

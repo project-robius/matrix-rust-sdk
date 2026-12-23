@@ -627,7 +627,7 @@ impl<P: RoomDataProvider> TimelineController<P> {
     ) -> Result<bool, Error> {
         let mut state = self.state.write().await;
 
-        let Some((item_pos, item)) = rfind_event_by_item_id(&state.items, item_id) else {
+        let Some((_, item)) = rfind_event_by_item_id(&state.items, item_id) else {
             warn!("Timeline item not found, can't add reaction");
             return Err(Error::FailedToToggleReaction);
         };
@@ -703,57 +703,16 @@ impl<P: RoomDataProvider> TimelineController<P> {
             return Ok(false);
         };
 
-        // Assume the redaction will work; we'll re-add the reaction if it
-        // didn't.
-        let Some(annotated_event_id) =
-            item.as_remote().map(|event_item| event_item.event_id.clone())
-        else {
-            warn!("remote reaction to remote event, but the associated item isn't remote");
-            return Ok(false);
-        };
+        trace!("redacting a previous reaction");
+        let send_handle = self.room_data_provider.redact(event_id.clone()).await?;
 
-        let mut reactions = item.reactions().clone();
-        let reaction_info = reactions.remove_reaction(user_id, key);
-
-        if reaction_info.is_some() {
-            let new_item = item.with_reactions(reactions);
-            state.items.replace(item_pos, new_item);
-        } else {
-            warn!(
-                "reaction is missing on the item, not removing it locally, \
-                 but sending redaction."
-            );
-        }
-
-        // Release the lock before running the request.
-        drop(state);
-
-        trace!("sending redact for a previous reaction");
-        if let Err(err) = self.room_data_provider.redact(&event_id, None, None).await {
-            if let Some(reaction_info) = reaction_info {
-                debug!("sending redact failed, adding the reaction back to the list");
-
-                let mut state = self.state.write().await;
-                if let Some((item_pos, item)) = rfind_event_by_id(&state.items, &annotated_event_id)
-                {
-                    // Re-add the reaction to the mapping.
-                    let mut reactions = item.reactions().clone();
-                    reactions
-                        .entry(key.to_owned())
-                        .or_default()
-                        .insert(user_id.to_owned(), reaction_info);
-                    let new_item = item.with_reactions(reactions);
-                    state.items.replace(item_pos, new_item);
-                } else {
-                    warn!(
-                        "couldn't find item to re-add reaction anymore; \
-                         maybe it's been redacted?"
-                    );
-                }
-            }
-
-            return Err(err);
-        }
+        // Hide the reaction while the timeline is still locked, i.e. without
+        // waiting for the local echo of the redaction: if the reaction is
+        // toggled again right away, that must add a new one.
+        let txn_id = send_handle
+            .as_ref()
+            .map_or_else(TransactionId::new, |handle| handle.transaction_id().to_owned());
+        state.handle_local_redaction(txn_id, event_id, None, send_handle);
 
         Ok(false)
     }
@@ -1140,6 +1099,7 @@ impl<P: RoomDataProvider> TimelineController<P> {
         let found_aggregation = match txn.meta.aggregations.try_remove_aggregation(
             &TimelineEventItemId::TransactionId(txn_id.to_owned()),
             &mut txn.items,
+            &txn.meta.room_version_rules,
         ) {
             Ok(val) => val,
             Err(err) => {
@@ -1506,27 +1466,7 @@ impl<P: RoomDataProvider> TimelineController<P> {
         reason: Option<String>,
         send_handle: Option<SendHandle>,
     ) {
-        let mut state = self.state.write().await;
-        let mut tr = state.transaction();
-
-        let target = TimelineEventItemId::EventId(redacts);
-
-        let aggregation = Aggregation::new_local(
-            TimelineEventItemId::TransactionId(txn_id),
-            AggregationKind::Redaction { reason },
-            send_handle,
-        );
-
-        tr.meta.aggregations.add(target.clone(), aggregation.clone());
-        find_item_and_apply_aggregation(
-            &tr.meta.aggregations,
-            &mut tr.items,
-            &target,
-            aggregation,
-            &tr.meta.room_version_rules,
-        );
-
-        tr.commit();
+        self.state.write().await.handle_local_redaction(txn_id, redacts, reason, send_handle);
     }
 
     /// Handle a single room send queue update.

@@ -1001,7 +1001,11 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
     fn handle_aggregation_redaction(&mut self, aggregation_id: OwnedEventId) -> bool {
         let aggregation_id = TimelineEventItemId::EventId(aggregation_id);
 
-        match self.meta.aggregations.try_remove_aggregation(&aggregation_id, self.items) {
+        match self.meta.aggregations.try_remove_aggregation(
+            &aggregation_id,
+            self.items,
+            &self.meta.room_version_rules,
+        ) {
             Ok(val) => val,
             // This wasn't a known aggregation that was redacted.
             Err(err) => {

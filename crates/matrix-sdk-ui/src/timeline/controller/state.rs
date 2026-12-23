@@ -32,10 +32,11 @@ use super::{
         Profile,
         date_dividers::DateDividerAdjuster,
         event_handler::{Flow, TimelineAction, TimelineEventContext, TimelineEventHandler},
-        event_item::RemoteEventOrigin,
+        event_item::{RemoteEventOrigin, TimelineEventItemId},
         traits::RoomDataProvider,
     },
-    ActiveCallInfo, DateDividerMode, TimelineMetadata, TimelineSettings, TimelineStateTransaction,
+    ActiveCallInfo, Aggregation, AggregationKind, DateDividerMode, TimelineMetadata,
+    TimelineSettings, TimelineStateTransaction, find_item_and_apply_aggregation,
     observable_items::ObservableItems,
 };
 use crate::{timeline::controller::TimelineFocusKind, unable_to_decrypt_hook::UtdHookManager};
@@ -214,6 +215,43 @@ impl<P: RoomDataProvider> TimelineState<P> {
             .handle_event(&mut date_divider_adjuster, timeline_action, None)
             .await;
         txn.adjust_date_dividers(date_divider_adjuster);
+
+        txn.commit();
+    }
+
+    /// Applies a local echo of a redaction, either to the redacted event's item
+    /// or, if that event is an aggregation, to the item it's shown on.
+    pub(super) fn handle_local_redaction(
+        &mut self,
+        txn_id: OwnedTransactionId,
+        redacts: OwnedEventId,
+        reason: Option<String>,
+        send_handle: Option<SendHandle>,
+    ) {
+        let mut txn = self.transaction();
+
+        let target = TimelineEventItemId::EventId(redacts);
+
+        let aggregation = Aggregation::new_local(
+            TimelineEventItemId::TransactionId(txn_id),
+            AggregationKind::Redaction { reason },
+            send_handle,
+        );
+
+        txn.meta.aggregations.add(target.clone(), aggregation.clone());
+        if !txn.meta.aggregations.update_redacted_aggregation(
+            &target,
+            &mut txn.items,
+            &txn.meta.room_version_rules,
+        ) {
+            find_item_and_apply_aggregation(
+                &txn.meta.aggregations,
+                &mut txn.items,
+                &target,
+                aggregation,
+                &txn.meta.room_version_rules,
+            );
+        }
 
         txn.commit();
     }
