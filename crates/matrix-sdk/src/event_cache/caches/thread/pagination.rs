@@ -343,6 +343,11 @@ impl PaginatedCache for ThreadEventCacheWrapper {
             }
 
             gap_chunk_id
+        } else if state.thread_linked_chunk().has_gap_or_unloaded_chunk() {
+            // There was no gap to start from, so we started from the end of the
+            // thread. A sync has brought a gap since then, and these events are from
+            // before that. Request the ones in the gap first.
+            return Ok(None);
         } else {
             None
         };

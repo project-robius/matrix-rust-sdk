@@ -302,6 +302,12 @@ impl EventLinkedChunk {
             .find_map(|chunk| as_variant!(chunk.content(), ChunkContent::Gap(gap) => gap.clone()))
     }
 
+    /// Is there a gap, or a chunk that isn't loaded, so there might be one before
+    /// the loaded events?
+    pub fn has_gap_or_unloaded_chunk(&self) -> bool {
+        self.rgap().is_some() || !self.first_chunk().is_definitive_head()
+    }
+
     /// Add a gap (i.e. pagination token) to the end of the linked chunk.
     ///
     /// Also make sure to get rid of empty event chunks before the gap, as they
