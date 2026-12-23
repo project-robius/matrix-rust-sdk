@@ -43,7 +43,7 @@ pub struct SpaceRoom {
     pub avatar_url: Option<OwnedMxcUri>,
     /// The type of room from `m.room.create`, if any.
     pub room_type: Option<RoomType>,
-    /// The number of members joined to the room.
+    /// The number of members joined to the room, or 0 if we don't know it yet.
     pub num_joined_members: u64,
     /// The join rule of the room.
     pub join_rule: Option<JoinRuleSummary>,
@@ -149,7 +149,11 @@ impl SpaceRoom {
             topic: room_info.topic().map(ToOwned::to_owned),
             avatar_url: room_info.avatar_url().map(ToOwned::to_owned),
             room_type: room_info.room_type().cloned(),
-            num_joined_members: known_room.joined_members_count(),
+            num_joined_members: if may_have_missing_members(known_room) {
+                0
+            } else {
+                known_room.joined_members_count()
+            },
             join_rule: room_info.join_rule().cloned().map(Into::into),
             world_readable: room_info
                 .history_visibility()
@@ -207,6 +211,21 @@ impl From<&HierarchySpaceChildEvent> for SpaceRoomChildState {
             origin_server_ts: event.origin_server_ts,
         }
     }
+}
+
+/// Whether a room that we've joined may have more members than we know of.
+///
+/// Right after our homeserver has joined a room on another homeserver, it only
+/// knows about us, and about up to five heroes if the room has no name. It
+/// doesn't tell us about the other members later, not even their number.
+pub(crate) fn may_have_missing_members(room: &Room) -> bool {
+    let room_info = room.clone_info();
+    // An unnamed room with fewer heroes than that has no other members.
+    let num_known_members = if room_info.heroes().len() < 5 { 1 } else { 6 };
+
+    room_info.state() == RoomState::Joined
+        && !room_info.are_members_synced()
+        && room_info.joined_members_count() <= num_known_members
 }
 
 async fn num_joined_service_members_or_default(room: &Room) -> u64 {
