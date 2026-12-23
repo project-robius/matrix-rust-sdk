@@ -906,30 +906,6 @@ impl DerefMut for ReactionsByKeyBySender {
     }
 }
 
-impl ReactionsByKeyBySender {
-    /// Removes (in place) a reaction from the sender with the given annotation
-    /// from the mapping.
-    ///
-    /// Returns true if the reaction was found and thus removed, false
-    /// otherwise.
-    pub(crate) fn remove_reaction(
-        &mut self,
-        sender: &UserId,
-        annotation: &str,
-    ) -> Option<ReactionInfo> {
-        if let Some(by_user) = self.0.get_mut(annotation)
-            && let Some(info) = by_user.swap_remove(sender)
-        {
-            // If this was the last reaction, remove the annotation entry.
-            if by_user.is_empty() {
-                self.0.swap_remove(annotation);
-            }
-            return Some(info);
-        }
-        None
-    }
-}
-
 /// Extends [`ShieldState`] to allow for a `SentInClear` code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TimelineEventShieldState {

@@ -268,6 +268,11 @@ impl Aggregation {
         !matches!(self.send_state, None | Some(EventSendState::Sent { .. }))
     }
 
+    /// Whether this is a redaction of the event it relates to.
+    fn is_redaction(&self) -> bool {
+        matches!(self.kind, AggregationKind::Redaction { .. })
+    }
+
     /// Apply an aggregation in-place to a given [`TimelineItemContent`].
     ///
     /// In case of success, returns an enum indicating whether the applied
@@ -654,28 +659,21 @@ impl Aggregations {
         &mut self,
         aggregation_id: &TimelineEventItemId,
         items: &mut ObservableItemsTransaction<'_>,
+        rules: &RoomVersionRules,
     ) -> Result<bool, AggregationError> {
-        let Some(found) = self.inverted_map.get(aggregation_id) else { return Ok(false) };
+        let Some(found) = self.inverted_map.get(aggregation_id).cloned() else { return Ok(false) };
 
         // Find and remove the aggregation in the other mapping.
-        let aggregation = if let Some(aggregations) = self.related_events.get_mut(found) {
-            let removed =
-                aggregations.iter().position(|agg| agg.own_id == *aggregation_id).map(|idx| {
-                    let removed = aggregations.remove(idx);
-                    // The same reaction from the same sender applied after this
-                    // one replaced it on the item.
-                    let hidden = matches!(
-                        &removed.kind,
-                        AggregationKind::Reaction { key, sender, .. }
-                            if latest_reaction(&aggregations[idx..], key, sender).is_some()
-                    );
-                    (removed, hidden)
-                });
+        let aggregation = if let Some(aggregations) = self.related_events.get_mut(&found) {
+            let removed = aggregations
+                .iter()
+                .position(|agg| agg.own_id == *aggregation_id)
+                .map(|idx| aggregations.remove(idx));
 
             // If this was the last aggregation, remove the entry in the
             // `related_events` mapping.
             if aggregations.is_empty() {
-                self.related_events.remove(found);
+                self.related_events.remove(&found);
             }
 
             removed
@@ -683,7 +681,7 @@ impl Aggregations {
             None
         };
 
-        let Some((aggregation, hidden)) = aggregation else {
+        let Some(aggregation) = aggregation else {
             warn!(
                 "incorrect internal state: {aggregation_id:?} was present in the inverted map, \
                  not in related-to map."
@@ -691,36 +689,69 @@ impl Aggregations {
             return Ok(false);
         };
 
-        if hidden {
+        // If this was one of our redactions of another aggregation, that one
+        // counts again.
+        if aggregation.is_redaction() && self.update_redacted_aggregation(&found, items, rules) {
             return Ok(true);
         }
 
-        if let Some((item_pos, item)) = rfind_event_by_item_id(items, found) {
+        self.update_item(&found, &aggregation, items, rules);
+
+        Ok(true)
+    }
+
+    /// Reflect on its item that one of our redactions of the aggregation with
+    /// the given id has been added or removed.
+    ///
+    /// Returns false if there's no such aggregation.
+    pub fn update_redacted_aggregation(
+        &self,
+        aggregation_id: &TimelineEventItemId,
+        items: &mut ObservableItemsTransaction<'_>,
+        rules: &RoomVersionRules,
+    ) -> bool {
+        let Some(target) = self.inverted_map.get(aggregation_id) else { return false };
+        let Some(aggregation) = self
+            .related_events
+            .get(target)
+            .and_then(|aggregations| aggregations.iter().find(|agg| agg.own_id == *aggregation_id))
+        else {
+            return false;
+        };
+
+        self.update_item(target, aggregation, items, rules);
+
+        true
+    }
+
+    /// Reflect on the target item whether the given aggregation still applies
+    /// to it, after it has been removed or redacted, or its redaction has been
+    /// cancelled.
+    fn update_item(
+        &self,
+        target: &TimelineEventItemId,
+        aggregation: &Aggregation,
+        items: &mut ObservableItemsTransaction<'_>,
+        rules: &RoomVersionRules,
+    ) {
+        let applied = match &aggregation.kind {
+            // An item only has the latest one of the same reactions from the
+            // same sender, so there may be another one to show.
+            AggregationKind::Reaction { key, sender, .. } => {
+                self.find_reaction(target, key, sender)
+            }
+            _ => self.applied_to(target).find(|agg| agg.own_id == aggregation.own_id),
+        };
+
+        if let Some((item_pos, item)) = rfind_event_by_item_id(items, target) {
             let mut cowed = Cow::Borrowed(&*item);
-            match aggregation.unapply(&mut cowed) {
+            let result = match applied {
+                Some(applied) => applied.apply(&mut cowed, rules),
+                None => aggregation.unapply(&mut cowed),
+            };
+            match result {
                 ApplyAggregationResult::UpdatedItem => {
-                    trace!("removed aggregation");
-
-                    // The same reaction from the same sender may still be
-                    // there, hidden by the one just removed: show it again.
-                    if let AggregationKind::Reaction { key, sender, .. } = &aggregation.kind
-                        && let Some(previous) = self
-                            .related_events
-                            .get(found)
-                            .and_then(|aggregations| latest_reaction(aggregations, key, sender))
-                        && let AggregationKind::Reaction { timestamp, shortcode, .. } =
-                            &previous.kind
-                    {
-                        cowed.to_mut().reactions_mut().entry(key.clone()).or_default().insert(
-                            sender.clone(),
-                            ReactionInfo {
-                                timestamp: *timestamp,
-                                send_state: previous.send_state.clone(),
-                                shortcode: shortcode.clone(),
-                            },
-                        );
-                    }
-
+                    trace!("updated the item of a removed or redacted aggregation");
                     items.replace(
                         item_pos,
                         TimelineItem::new(cowed.into_owned(), item.internal_id.to_owned()),
@@ -733,15 +764,12 @@ impl Aggregations {
                 ApplyAggregationResult::Edit => {
                     // This edit has been removed; try to find another that
                     // still applies.
-                    let resolved = self
-                        .related_events
-                        .get(found)
-                        .is_some_and(|aggregations| resolve_edits(aggregations, items, &mut cowed));
+                    let resolved = resolve_edits(self, target, items, &mut cowed);
                     // Otherwise nothing is pending anymore: put back what our
                     // edits replaced.
                     if !resolved {
                         if cowed.unedited_kind.is_none() && cowed.edit_send_state.is_none() {
-                            return Ok(true);
+                            return;
                         }
                         let item = cowed.to_mut();
                         if let Some(kind) = item.unedited_kind.take().map(|kind| *kind)
@@ -767,10 +795,8 @@ impl Aggregations {
                 }
             }
         } else {
-            info!("missing related-to item ({found:?}) for aggregation {aggregation_id:?}");
+            info!("missing related-to item ({target:?}) for aggregation {:?}", aggregation.own_id);
         }
-
-        Ok(true)
     }
 
     /// Apply all the aggregations to a [`TimelineItemContent`].
@@ -806,13 +832,9 @@ impl Aggregations {
             self.promote_pending_beacon_stop(sender, event_id.clone(), &live_location.beacon_info);
         }
 
-        let Some(aggregations) = self.related_events.get(item_id) else {
-            return Ok(());
-        };
-
         let mut has_edits = false;
 
-        for a in aggregations {
+        for a in self.applied_to(item_id) {
             match a.apply(event, rules) {
                 ApplyAggregationResult::Edit => {
                     has_edits = true;
@@ -823,7 +845,7 @@ impl Aggregations {
         }
 
         if has_edits {
-            resolve_edits(aggregations, items, event);
+            resolve_edits(self, item_id, items, event);
         }
 
         Ok(())
@@ -979,15 +1001,41 @@ impl Aggregations {
         self.inverted_map.get(item)
     }
 
+    /// The aggregations that apply to `target`, i.e. those that haven't been
+    /// redacted.
+    ///
+    /// A redaction from the server removes an aggregation for good, whereas one
+    /// of our own might still be cancelled, so it leaves the aggregation in
+    /// place.
+    fn applied_to(
+        &self,
+        target: &TimelineEventItemId,
+    ) -> impl DoubleEndedIterator<Item = &Aggregation> {
+        self.related_events.get(target).into_iter().flatten().filter(|agg| !self.is_redacted(agg))
+    }
+
+    /// Whether the given aggregation has been redacted, see
+    /// [`Self::applied_to`].
+    fn is_redacted(&self, aggregation: &Aggregation) -> bool {
+        // Redacting a redaction doesn't undo it.
+        !aggregation.is_redaction()
+            && self
+                .related_events
+                .get(&aggregation.own_id)
+                .is_some_and(|aggregations| aggregations.iter().any(Aggregation::is_redaction))
+    }
+
     /// Find the latest reaction with the given key sent by `sender` on
-    /// `target`.
+    /// `target`, i.e. the one shown on the item: the last one applied wins.
     pub fn find_reaction(
         &self,
         target: &TimelineEventItemId,
         key: &str,
         sender: &UserId,
     ) -> Option<&Aggregation> {
-        latest_reaction(self.related_events.get(target)?, key, sender)
+        self.applied_to(target).rev().find(|agg| {
+            matches!(&agg.kind, AggregationKind::Reaction { key: k, sender: s, .. } if k == key && s == sender)
+        })
     }
 
     /// The send handle of our earliest pending aggregation of some kind on
@@ -1007,24 +1055,13 @@ impl Aggregations {
     }
 }
 
-/// The latest reaction with the given key sent by `sender` among
-/// `aggregations`, i.e. the one shown on the item: the last one applied wins.
-fn latest_reaction<'a>(
-    aggregations: &'a [Aggregation],
-    key: &str,
-    sender: &UserId,
-) -> Option<&'a Aggregation> {
-    aggregations.iter().rev().find(|agg| {
-        matches!(&agg.kind, AggregationKind::Reaction { key: k, sender: s, .. } if k == key && s == sender)
-    })
-}
-
 /// Look at all the edits of a given event, and apply the most recent one, if
 /// found.
 ///
 /// Returns true if an edit was found and applied, false otherwise.
 fn resolve_edits(
-    aggregations: &[Aggregation],
+    aggregations: &Aggregations,
+    target: &TimelineEventItemId,
     items: &ObservableItemsTransaction<'_>,
     event: &mut Cow<'_, EventTimelineItem>,
 ) -> bool {
@@ -1035,7 +1072,7 @@ fn resolve_edits(
     let mut best_edit: Option<(PendingEdit, bool)> = None;
     let mut best_edit_pos = None;
 
-    for a in aggregations {
+    for a in aggregations.applied_to(target) {
         if let AggregationKind::Edit(pending_edit) = &a.kind {
             // One of our own edits is always the most recent, even once sent
             // but not echoed yet.
@@ -1090,7 +1127,7 @@ fn resolve_edits(
 
     if let Some((edit, is_local_echo)) = best_edit {
         if edit_item(event, edit, is_local_echo) {
-            let send_state = edit_send_state(aggregations);
+            let send_state = edit_send_state(aggregations.applied_to(target));
             let item = event.to_mut();
             if send_state.is_none() {
                 // No edit of ours is pending anymore, so drop the snapshot too.
@@ -1246,14 +1283,16 @@ fn same_send_state_kind(a: Option<&EventSendState>, b: Option<&EventSendState>) 
 
 /// The send state to expose for an item's edits: a failed edit blocks the later
 /// ones, so it wins over pending, which wins over sent.
-fn edit_send_state(aggregations: &[Aggregation]) -> Option<EventSendState> {
+fn edit_send_state<'a>(
+    aggregations: impl IntoIterator<Item = &'a Aggregation>,
+) -> Option<EventSendState> {
     let rank = |s: &EventSendState| match s {
         EventSendState::SendingFailed { .. } => 2,
         EventSendState::NotSentYet { .. } => 1,
         EventSendState::Sent { .. } => 0,
     };
     aggregations
-        .iter()
+        .into_iter()
         .filter(|a| matches!(a.kind, AggregationKind::Edit(_)))
         .filter_map(|a| a.send_state.as_ref())
         .max_by_key(|s| rank(s))
@@ -1272,6 +1311,11 @@ pub(crate) fn find_item_and_apply_aggregation(
     aggregation: Aggregation,
     rules: &RoomVersionRules,
 ) -> Option<EventTimelineItem> {
+    if aggregations.is_redacted(&aggregation) {
+        trace!("not applying an aggregation that has been redacted");
+        return None;
+    }
+
     let Some((idx, event_item)) = rfind_event_by_item_id(items, target) else {
         trace!("couldn't find aggregation's target {target:?}");
         return None;
@@ -1288,9 +1332,7 @@ pub(crate) fn find_item_and_apply_aggregation(
             Some(new_event_item)
         }
         ApplyAggregationResult::Edit => {
-            if let Some(aggregations) = aggregations.related_events.get(target)
-                && resolve_edits(aggregations, items, &mut cowed)
-            {
+            if resolve_edits(aggregations, target, items, &mut cowed) {
                 let new_event_item = cowed.into_owned();
                 let new_item =
                     TimelineItem::new(new_event_item.clone(), event_item.internal_id.to_owned());
