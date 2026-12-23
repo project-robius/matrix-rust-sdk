@@ -48,6 +48,7 @@ use matrix_sdk_base::{
         MemberEvent, RawAnySyncOrStrippedState, RawSyncOrStrippedState, SyncOrStrippedState,
     },
     media::{MediaThumbnailSettings, store::IgnoreMediaRetentionPolicy},
+    notification_settings::remove_push_rules_for_encrypted_events,
     serde_helpers::extract_relation,
     store::{StateStoreExt, ThreadSubscriptionStatus},
     sync::{JoinedRoomUpdate, RoomUpdates},
@@ -260,7 +261,11 @@ pub struct PushContext {
 
 impl PushContext {
     /// Create a new [`PushContext`] from its inner components.
-    pub fn new(push_condition_room_ctx: PushConditionRoomCtx, push_rules: Ruleset) -> Self {
+    ///
+    /// It leaves out the push rules that only have the homeserver push every
+    /// encrypted event, see [`remove_push_rules_for_encrypted_events`].
+    pub fn new(push_condition_room_ctx: PushConditionRoomCtx, mut push_rules: Ruleset) -> Self {
+        remove_push_rules_for_encrypted_events(&mut push_rules);
         Self { push_condition_room_ctx, push_rules }
     }
 

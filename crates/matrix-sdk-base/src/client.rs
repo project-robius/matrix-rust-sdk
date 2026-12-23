@@ -72,6 +72,7 @@ use crate::{
     error::{Error, Result},
     event_cache::store::EventCacheStoreLock,
     media::store::MediaStoreLock,
+    notification_settings::remove_push_rules_for_encrypted_events,
     response_processors::{self as processors, Context},
     room::{
         Room, RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons, RoomMembersUpdate, RoomState,
@@ -1169,7 +1170,7 @@ impl BaseClient {
         self.olm_machine.read().await
     }
 
-    /// Get the push rules.
+    /// Get the push rules to check events against.
     ///
     /// Gets the push rules previously processed, otherwise get them from the
     /// store. As a fallback, uses [`Ruleset::server_default`] if the user is
@@ -1179,23 +1180,25 @@ impl BaseClient {
         global_account_data_processor: &processors::account_data::Global,
     ) -> Result<Ruleset> {
         let _timer = timer!(Level::TRACE, "get_push_rules");
-        if let Some(event) = global_account_data_processor
+        let mut push_rules = if let Some(event) = global_account_data_processor
             .push_rules()
             .and_then(|ev| ev.deserialize_as_unchecked::<PushRulesEvent>().ok())
         {
-            Ok(event.content.global)
+            event.content.global
         } else if let Some(event) = self
             .state_store
             .get_account_data_event_static::<PushRulesEventContent>()
             .await?
             .and_then(|ev| ev.deserialize().ok())
         {
-            Ok(event.content.global)
+            event.content.global
         } else if let Some(session_meta) = self.state_store.session_meta() {
-            Ok(Ruleset::server_default(&session_meta.user_id))
+            Ruleset::server_default(&session_meta.user_id)
         } else {
-            Ok(Ruleset::new())
-        }
+            Ruleset::new()
+        };
+        remove_push_rules_for_encrypted_events(&mut push_rules);
+        Ok(push_rules)
     }
 
     /// Gets the ignore user list.

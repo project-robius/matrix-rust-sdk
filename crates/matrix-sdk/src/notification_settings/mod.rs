@@ -39,7 +39,10 @@ mod command;
 mod rule_commands;
 mod rules;
 
-pub use matrix_sdk_base::notification_settings::RoomNotificationMode;
+pub use matrix_sdk_base::notification_settings::{
+    RoomNotificationMode, is_push_rule_for_encrypted_events,
+    remove_push_rules_for_encrypted_events,
+};
 
 use crate::{
     Client, Result, config::RequestConfig, error::NotificationSettingsError,
