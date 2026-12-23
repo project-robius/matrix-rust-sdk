@@ -20,7 +20,8 @@ use futures_util::future::join_all;
 use imbl::Vector;
 use itertools::Itertools;
 use matrix_sdk::{
-    Client, Error, locks::Mutex, paginators::PaginationToken, task_monitor::BackgroundTaskHandle,
+    Client, Error, RoomState, locks::Mutex, paginators::PaginationToken,
+    task_monitor::BackgroundTaskHandle,
 };
 use ruma::{
     OwnedRoomId,
@@ -153,14 +154,21 @@ impl SpaceRoomList {
                                         .find_position(|room| &room.room_id == updated_room_id)
                                         && let Some(updated_room) = client.get_room(updated_room_id)
                                     {
-                                        mutable_rooms.set(
-                                            position,
-                                            SpaceRoom::new_from_known(
-                                                &updated_room,
-                                                room.children_count,
-                                            )
-                                            .await,
-                                        );
+                                        let mut updated_space_room = SpaceRoom::new_from_known(
+                                            &updated_room,
+                                            room.children_count,
+                                        )
+                                        .await;
+                                        // Only the space knows these, not the room itself.
+                                        updated_space_room.via = room.via.clone();
+                                        updated_space_room.suggested = room.suggested;
+                                        // The room's own member count is only up to date while
+                                        // we're in it.
+                                        if updated_room.state() != RoomState::Joined {
+                                            updated_space_room.num_joined_members =
+                                                room.num_joined_members;
+                                        }
+                                        mutable_rooms.set(position, updated_space_room);
                                     }
                                 }
                             }
