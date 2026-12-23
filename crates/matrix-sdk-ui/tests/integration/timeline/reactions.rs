@@ -177,13 +177,17 @@ async fn test_abort_before_being_sent() {
     sleep(Duration::from_millis(300)).await;
 
     assert_let_timeout!(Some(timeline_updates) = stream.next());
-    assert_eq!(timeline_updates.len(), 1);
+    assert_eq!(timeline_updates.len(), 2);
 
-    // The remote event comes in.
+    // The remote event comes in…
     assert_let!(VectorDiff::Set { index: 1, value: remote_event } = &timeline_updates[0]);
     let remote_event = remote_event.as_event().unwrap();
     assert_eq!(remote_event.event_id(), Some(event_id));
     assert_eq!(remote_event.reactions().len(), 1);
+
+    // …And then its redaction.
+    assert_let!(VectorDiff::Set { index: 1, value: remote_event } = &timeline_updates[1]);
+    assert!(remote_event.as_event().unwrap().reactions().is_empty());
 
     assert_pending!(stream);
 }

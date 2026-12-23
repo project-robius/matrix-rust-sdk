@@ -2377,10 +2377,30 @@ impl QueueStorage {
 
         let reactions_and_medias =
             dependent_requests.into_iter().filter_map(|dep| match dep.kind {
-                DependentQueuedRequestKind::EditEvent { .. }
-                | DependentQueuedRequestKind::RedactEventWithReason { .. } => {
-                    // TODO: reflect local edits/redacts too?
+                DependentQueuedRequestKind::EditEvent { .. } => {
+                    // TODO: reflect local edits too?
                     None
+                }
+
+                DependentQueuedRequestKind::RedactEventWithReason { reason } => {
+                    // Once the cancelled event has been sent, its redaction is
+                    // about to be queued.
+                    let redacts = dep.parent_key?.into_event_id()?;
+
+                    Some(LocalEcho {
+                        transaction_id: dep.own_transaction_id.clone().into(),
+                        content: LocalEchoContent::Redaction {
+                            redacts,
+                            reason,
+                            send_handle: SendHandle {
+                                room: room.clone(),
+                                transaction_id: dep.own_transaction_id.into(),
+                                media_handles: vec![],
+                                created_at: dep.created_at,
+                            },
+                            send_error: None,
+                        },
+                    })
                 }
 
                 DependentQueuedRequestKind::ReactEvent { key } => Some(LocalEcho {
@@ -2668,27 +2688,43 @@ impl QueueStorage {
                         ));
                     };
 
-                    // The parent event has been sent; send a redaction.
+                    // The parent event has been sent; queue its redaction.
                     let room = client
                         .get_room(&self.room_id)
                         .ok_or(RoomSendQueueError::RoomDisappeared)?;
 
-                    // Ideally we'd use the send queue to send the redaction,
-                    // but the protocol has changed the shape of a
-                    // room.redaction after v11, so keep it simple and try once
-                    // here.
-
-                    if let Err(err) = room
-                        .redact(
-                            &event_id,
-                            reason.as_deref(),
-                            Some(dependent_request.own_transaction_id.into()),
+                    let transaction_id =
+                        OwnedTransactionId::from(dependent_request.own_transaction_id);
+                    store
+                        .save_send_queue_request(
+                            &self.room_id,
+                            transaction_id.clone(),
+                            dependent_request.created_at,
+                            QueuedRequestKind::Redaction {
+                                redacts: event_id.clone(),
+                                reason: reason.clone(),
+                            },
+                            Self::HIGH_PRIORITY,
                         )
                         .await
-                    {
-                        warn!("error when sending a redact for {event_id}: {err}");
-                        return Ok(false);
-                    }
+                        .map_err(RoomSendQueueStorageError::StateStoreError)?;
+
+                    // So far, observers think that the event is gone. Its
+                    // redaction may take a while, so tell them about that.
+                    new_updates.push(RoomSendQueueUpdate::NewLocalEvent(LocalEcho {
+                        transaction_id: transaction_id.clone(),
+                        content: LocalEchoContent::Redaction {
+                            redacts: event_id,
+                            reason,
+                            send_handle: SendHandle {
+                                room: room.send_queue(),
+                                transaction_id,
+                                media_handles: vec![],
+                                created_at: dependent_request.created_at,
+                            },
+                            send_error: None,
+                        },
+                    }));
                 } else {
                     // The parent event is still local (sending must have
                     // failed); redact the local echo.

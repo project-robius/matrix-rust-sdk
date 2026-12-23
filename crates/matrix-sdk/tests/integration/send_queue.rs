@@ -1179,7 +1179,7 @@ async fn test_cancellation() {
         .await;
 
     // The redact of txn1 will happen because we asked for it previously.
-    mock.mock_room_redact().ok(event_id!("$1")).mount().await;
+    mock.mock_room_redact().ok(event_id!("$redaction")).mock_once().mount().await;
 
     let handle1 = q.send(RoomMessageEventContent::text_plain("msg1").into()).await.unwrap();
     let handle2 = q.send(RoomMessageEventContent::text_plain("msg2").into()).await.unwrap();
@@ -1236,8 +1236,13 @@ async fn test_cancellation() {
     // Let the server process the responses.
     drop(lock_guard);
 
-    // Now the server will process msg1 and msg5.
+    // Now the server will process msg1, its redaction, and msg5.
     assert_update!((global_watch, watch) => sent { txn = txn1, });
+    let redaction_txn = assert_update!((global_watch, watch) => local echo redaction {
+        redacts = event_id!("$1"),
+        reason = None
+    });
+    assert_update!((global_watch, watch) => sent { txn = redaction_txn, });
     assert_update!((global_watch, watch) => sent { txn = txn5, });
     assert!(watch.is_empty());
 }
@@ -1931,9 +1936,11 @@ async fn test_abort_with_reason_while_being_sent_then_sent() {
 
     // The event is still sent, then redacted.
     assert_update!((global_watch, watch) => sent { txn = txn, });
-
-    // Let the redaction endpoint be called.
-    sleep(Duration::from_secs(1)).await;
+    let redaction_txn = assert_update!((global_watch, watch) => local echo redaction {
+        redacts = event_id!("$1"),
+        reason = Some("changed my mind".to_owned())
+    });
+    assert_update!((global_watch, watch) => sent { txn = redaction_txn, });
 
     // The redaction carried the reason.
     let requests = mock.server().received_requests().await.unwrap();
@@ -2531,11 +2538,16 @@ async fn test_reactions() {
     // Drop the guard to let the mock server process events.
     drop(lock_guard);
 
-    // Previous emoji has been sent; it will be redacted later.
+    // Previous emoji has been sent, so it's redacted.
     assert_update!((global_watch, watch) => sent { txn = emoji2_txn, event_id = event_id!("$1") });
+    let redaction_txn = assert_update!((global_watch, watch) => local echo redaction {
+        redacts = event_id!("$1"),
+        reason = None
+    });
 
-    // The final emoji is sent.
+    // The final emoji is sent, since it was queued before the redaction.
     assert_update!((global_watch, watch) => sent { txn = emoji3_txn, event_id = event_id!("$2") });
+    assert_update!((global_watch, watch) => sent { txn = redaction_txn, event_id = event_id!("$3") });
 
     // Cancelling sending of the third emoji fails because it's been sent
     // already.
@@ -4299,6 +4311,11 @@ async fn test_cancel_upload_while_sending_event() {
     assert_update!((global_watch, watch) => cancelled { txn = upload_txn });
     // …But the event is still sent, before getting redacted.
     assert_update!((global_watch, watch) => sent { txn = upload_txn, });
+    let redaction_txn = assert_update!((global_watch, watch) => local echo redaction {
+        redacts = event_id!("$media"),
+        reason = None
+    });
+    assert_update!((global_watch, watch) => sent { txn = redaction_txn, });
 
     // The event cache doesn't contain the media with the local URI.
     client
@@ -4320,9 +4337,6 @@ async fn test_cancel_upload_while_sending_event() {
         )
         .await
         .unwrap();
-
-    // Let things settle (and the redaction endpoint be called).
-    sleep(Duration::from_secs(1)).await;
 
     // Trying to abort after it's been sent/redacted is a no-op
     let aborted = upload_handle.abort().await.unwrap();
