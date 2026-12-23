@@ -101,8 +101,11 @@ impl LatestEventValue {
                 };
                 let is_own = client.user_id().map(|user_id| user_id == sender).unwrap_or(false);
 
-                let profile =
-                    TimelineDetails::from_initial_value(Profile::load(room, &sender).await);
+                let profile = match Profile::load(room, &sender).await {
+                    Some(profile) => Some(profile),
+                    None => Profile::load_from_history(room, &sender).await,
+                };
+                let profile = TimelineDetails::from_initial_value(profile);
 
                 match TimelineItemContent::from_event(room, timeline_event).await {
                     Some(content) => Self::Remote { timestamp, sender, is_own, profile, content },

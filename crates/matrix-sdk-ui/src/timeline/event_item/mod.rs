@@ -816,6 +816,19 @@ impl Profile {
             }
         }
     }
+
+    /// Load the profile of a user that [`Self::load()`] doesn't know from the
+    /// room's history.
+    ///
+    /// This doesn't tell whether the display name is ambiguous.
+    pub(super) async fn load_from_history(room: &Room, user_id: &UserId) -> Option<Self> {
+        let profile = room.find_profile_in_history(user_id).await?.content;
+        Some(Self {
+            display_name: profile.displayname,
+            avatar_url: profile.avatar_url,
+            ..Default::default()
+        })
+    }
 }
 
 /// Some details of an [`EventTimelineItem`] that may require server requests

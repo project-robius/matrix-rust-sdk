@@ -184,6 +184,7 @@ use crate::{
     client::WeakClient,
     config::RequestConfig,
     error::{BeaconError, WrongRoomState},
+    event_cache::RFindMapOutcome,
     event_handler::{EventHandler, EventHandlerDropGuard, EventHandlerHandle, SyncEvent},
     live_locations_observer::LiveLocationsObserver,
     media::{MediaFormat, MediaRequestParameters},
@@ -233,6 +234,10 @@ impl Deref for Room {
 
 const TYPING_NOTICE_TIMEOUT: Duration = Duration::from_secs(4);
 const TYPING_NOTICE_RESEND_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The maximum number of stored chunks of a room's history to read, past the
+/// in-memory ones, to find a user's profile.
+const MAX_STORED_CHUNKS_TO_SCAN: usize = 10;
 
 /// A thread subscription, according to the semantics of MSC4306.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1347,6 +1352,35 @@ impl Room {
             .inspect_err(|error| debug!("Failed to fetch a former member's profile: {error}"))
             .ok()?;
         MinimalRoomMemberEvent::own_profile(&event.raw().deserialize_as_unchecked().ok()?)
+    }
+
+    /// Find the latest profile that the given user has set themselves in the
+    /// newest part of this room's history, in the
+    /// [event cache][`crate::event_cache`].
+    ///
+    /// This is meant for users that [`Room::get_member_no_sync()`] doesn't know
+    /// because the room's members haven't been fetched yet. As opposed to that
+    /// method, this can't tell whether other members use the same display name.
+    pub async fn find_profile_in_history(
+        &self,
+        user_id: &UserId,
+    ) -> Option<MinimalRoomMemberEvent> {
+        let (event_cache, _drop_handles) =
+            self.client.event_cache()?.room(self.room_id()).await.ok()?;
+
+        let outcome = event_cache
+            .rfind_map_event_until_gap_by(MAX_STORED_CHUNKS_TO_SCAN, |event| {
+                let event = event.raw();
+                let event_type = event.get_field::<StateEventType>("type").ok()??;
+                let state_key = event.get_field::<&str>("state_key").ok()??;
+
+                (event_type == StateEventType::RoomMember && state_key == user_id)
+                    .then(|| event.deserialize_as_unchecked::<SyncRoomMemberEvent>().ok())?
+            })
+            .await
+            .ok()?;
+
+        MinimalRoomMemberEvent::own_profile(&as_variant!(outcome, RFindMapOutcome::Found)?)
     }
 
     /// Get a specific member of this room.
