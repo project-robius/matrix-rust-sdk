@@ -95,6 +95,14 @@
 //! didn't get a new better receipt that matched known events. In that case, we
 //! can just consider that all the events are new, and count them as such.
 //!
+//! ### Ignored users
+//!
+//! The homeserver doesn't return the events of ignored users. If the latest
+//! active receipt is on one of those, it moves to the closest event before it:
+//! either while that event is still in the store (see
+//! [`leave_out_ignored_users`]), or once the older events are loaded, by the
+//! time when it was sent (see [`find_receipt_before`]).
+//!
 //! [`RoomInfo`]: crate::RoomInfo
 //! [`RoomEventCache`]: super::room::RoomEventCache
 //! [`ThreadEventCache`]: super::thread::ThreadEventCache
@@ -105,28 +113,34 @@ use std::{
     iter::once,
     mem::take,
     ops::{ControlFlow, Deref, DerefMut},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use matrix_sdk_base::{
+    RoomInfoNotableUpdateReasons, ThreadingSupport,
     event_cache::{
         Gap,
         store::{DEFAULT_CHUNK_CAPACITY, EventCacheStoreLockGuard},
     },
-    linked_chunk::{Chunk, ChunkContent, LinkedChunkId},
+    linked_chunk::{Chunk, ChunkContent, LinkedChunkId, RawChunk},
     read_receipts::{LatestReadReceipt, ReadReceipts, UnreadThreadMention},
     serde_helpers::extract_relation,
     store::DynStateStore,
 };
 use matrix_sdk_common::{
-    deserialized_responses::TimelineEvent, ring_buffer::RingBuffer,
+    BoxFuture, deserialized_responses::TimelineEvent, ring_buffer::RingBuffer,
     serde_helpers::extract_thread_root,
 };
 use ruma::{
-    EventId, OwnedEventId, OwnedUserId, RoomId, UserId,
+    EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
+    api::{client::state::get_state_event_for_key, error::ErrorKind},
     events::{
         AnySyncStateEvent, AnySyncTimelineEvent, MessageLikeEventType, StateEventType,
         SyncStateEvent,
+        fully_read::FullyReadEventContent,
         receipt::{
             Receipt, ReceiptEventContent, ReceiptThread, ReceiptType, Receipts, UserReceipts,
         },
@@ -136,6 +150,7 @@ use ruma::{
     push::Action,
     serde::Raw,
 };
+use serde::de::IgnoredAny;
 use tracing::{debug, instrument, trace, warn};
 
 use super::{
@@ -147,6 +162,7 @@ use super::{
     },
     event_linked_chunk::EventLinkedChunk,
 };
+use crate::{Room, client::WeakClient, room::WeakRoom};
 
 /// Number of paginations allowed per read-receipt request: the safety net for a
 /// receipt target that never surfaces.
@@ -161,15 +177,35 @@ const READ_RECEIPT_MAX_BATCHES: usize = 20;
 /// be lost.
 pub(super) fn paginate_for_read_receipt(
     queue: &BackPaginationQueue,
-    room_id: &RoomId,
+    weak_room: &WeakRoom,
     needs_older_events: Arc<AtomicBool>,
 ) {
+    let room_id = weak_room.room_id();
     debug!(%room_id, "started backfill request for read receipts");
+
+    let is_needed = {
+        let weak_room = weak_room.clone();
+
+        move || -> BoxFuture<'static, bool> {
+            let weak_room = weak_room.clone();
+            let needs_older_events = needs_older_events.clone();
+
+            Box::pin(async move {
+                // Before we go back, make sure that there's an event to find. The timeline
+                // may have been cleared since the last time.
+                if needs_older_events.load(Ordering::Relaxed) {
+                    check_latest_active_receipt(weak_room).await;
+                }
+
+                needs_older_events.load(Ordering::Relaxed)
+            })
+        }
+    };
 
     let request = BackPaginationRequest {
         room_id: room_id.to_owned(),
         priority: Priority::Normal,
-        is_needed: Some(needs_older_events),
+        is_needed: Some(Box::new(is_needed)),
         stop: Box::new(|_| ControlFlow::Continue(())),
         batch_size: BATCH_SIZE,
         // A receipt target that never surfaces mustn't reload the whole stored
@@ -183,6 +219,283 @@ pub(super) fn paginate_for_read_receipt(
         Ok(handle) => handle.detach(),
         Err(err) => warn!(%room_id, "couldn't enqueue a read-receipt backfill request: {err}"),
     }
+}
+
+/// Ask the homeserver for the event that the room's latest active receipt is on,
+/// if we don't know whether it returns that.
+///
+/// See [`RoomEventCacheState::is_receipt_available`].
+///
+/// [`RoomEventCacheState::is_receipt_available`]: super::room::RoomEventCacheState::is_receipt_available
+async fn check_latest_active_receipt(weak_room: WeakRoom) {
+    let Some(room) = weak_room.get() else { return };
+    let Some(receipt) = room.read_receipts().latest_active else { return };
+
+    let client = room.client();
+    let Some(event_cache) = client.event_cache() else { return };
+    let Ok((room_event_cache, _drop_handles)) = event_cache.room(room.room_id()).await else {
+        return;
+    };
+
+    if room_event_cache.is_receipt_available(&receipt).await.is_some() {
+        return;
+    }
+
+    let event_id = receipt.event_id;
+    let is_available = match room.load_or_fetch_event(&event_id, None).await {
+        Ok(_) => true,
+        Err(err) => {
+            if !matches!(
+                err.client_api_error_kind(),
+                Some(ErrorKind::NotFound | ErrorKind::Forbidden)
+            ) {
+                // The next back-pagination tries this again.
+                debug!(room_id = %room.room_id(), "Failed to fetch a receipt's event: {err}");
+                return;
+            }
+            false
+        }
+    };
+
+    if let Err(err) = room_event_cache.set_checked_receipt(event_id, is_available).await {
+        warn!(room_id = %room.room_id(), "Failed to update the read receipts: {err}");
+    }
+}
+
+/// Get a receipt on the newest loaded event that was sent before the given
+/// time, or `None` if there may be a newer one that isn't loaded yet.
+fn find_receipt_before<T>(
+    linked_chunk: &EventLinkedChunk,
+    event_filter: &T,
+    time: MilliSecondsSinceUnixEpoch,
+) -> Option<LatestReadReceipt>
+where
+    T: EventFilter,
+{
+    let receipt = linked_chunk
+        .revents()
+        .map(|(_pos, event)| event)
+        .filter(|event| event_filter.filter(event))
+        .filter(|event| event.timestamp().is_some_and(|sent_at| sent_at <= time))
+        .find_map(receipt_on)?;
+
+    (!has_gap_after(linked_chunk, &receipt.event_id)).then_some(receipt)
+}
+
+/// Create a receipt on the given event.
+fn receipt_on(event: &TimelineEvent) -> Option<LatestReadReceipt> {
+    let event_id = event.event_id()?.to_owned();
+
+    Some(LatestReadReceipt { event_id, sender: event.sender(), time: event.timestamp() })
+}
+
+/// Update a room's read receipts and unread counts right before the events of
+/// newly ignored users are removed from the store, since the homeserver won't
+/// return those again.
+///
+/// If the latest active receipt is on such an event, it's moved to the closest
+/// one before it that remains, and the unread counts leave out the others.
+pub(in super::super) async fn leave_out_ignored_users(
+    room: &Room,
+    store: &EventCacheStoreLockGuard,
+    newly_ignored_users: &HashSet<OwnedUserId>,
+) -> crate::Result<LeaveOutOutcome> {
+    let room_id = room.room_id();
+    let prev_read_receipts = room.read_receipts();
+    let mut read_receipts = prev_read_receipts.clone();
+
+    let is_ignored = |event: &TimelineEvent| {
+        event.sender().is_some_and(|sender| newly_ignored_users.contains(&sender))
+            && !is_state_event(event)
+    };
+    let is_stored_and_ignored = async |event_id: &EventId| -> crate::Result<bool> {
+        Ok(store.find_event(room_id, event_id).await?.is_some_and(|event| is_ignored(&event)))
+    };
+
+    let receipt_event_id =
+        read_receipts.latest_active.as_ref().map(|receipt| receipt.event_id.clone());
+    let receipt_event = match &receipt_event_id {
+        Some(event_id) => store.find_event(room_id, event_id).await?,
+        None => None,
+    };
+    let is_receipt_ignored = receipt_event.as_ref().is_some_and(is_ignored);
+    let mut is_missing_events = receipt_event_id.is_some() && receipt_event.is_none();
+
+    if is_receipt_ignored || read_receipts.num_unread > 0 || read_receipts.num_notifications > 0 {
+        let with_threading_support = matches!(
+            room.client().base_client().threading_support,
+            ThreadingSupport::Enabled { .. }
+        );
+
+        // What the ignored events contribute to the unread counts.
+        let mut ignored = ReadReceipts {
+            seen_mentions: read_receipts.seen_mentions.clone(),
+            ..Default::default()
+        };
+        let mut counted = Counted::default();
+        let mut is_unread = true;
+
+        let linked_chunk_id = LinkedChunkId::Room(room_id);
+        let (mut chunk, _) = store.load_last_chunk(linked_chunk_id).await?;
+
+        // Go through the events from the newest to the oldest one.
+        'chunks: while let Some(RawChunk { content, identifier, .. }) = chunk {
+            let events = match content {
+                ChunkContent::Items(events) => events,
+                // The closest event that remains may be in the gap.
+                ChunkContent::Gap(_) if !is_unread => break,
+                ChunkContent::Gap(_) => vec![],
+            };
+
+            for event in events.iter().rev() {
+                if let Some(receipt_event_id) = &receipt_event_id
+                    && event.event_id() == Some(receipt_event_id)
+                {
+                    is_unread = false;
+
+                    if !is_receipt_ignored {
+                        break 'chunks;
+                    }
+                }
+
+                // Look for the ignored events up to the receipt, and for one that isn't
+                // ignored from there on.
+                if is_ignored(event) != is_unread
+                    || with_threading_support && is_in_thread(event, store, room_id).await?
+                {
+                    continue;
+                }
+
+                if is_unread {
+                    ignored.process_event_once(event, room.own_user_id(), &mut counted);
+                } else if let Some(receipt) = receipt_on(event) {
+                    read_receipts.replace_latest_active(receipt);
+                    break 'chunks;
+                }
+            }
+
+            chunk = store.load_previous_chunk(linked_chunk_id, identifier).await?;
+        }
+
+        read_receipts.num_unread = read_receipts.num_unread.saturating_sub(ignored.num_unread);
+        read_receipts.num_notifications =
+            read_receipts.num_notifications.saturating_sub(ignored.num_notifications);
+        read_receipts.num_mentions =
+            read_receipts.num_mentions.saturating_sub(ignored.num_mentions);
+        read_receipts.mentions.retain(|event_id| !ignored.mentions.contains(event_id));
+
+        is_missing_events = is_unread;
+    }
+
+    for mention in take(&mut read_receipts.thread_mentions) {
+        let is_mention_ignored = match &mention.sender {
+            Some(sender) => newly_ignored_users.contains(sender),
+            // Mentions that older versions stored don't have this.
+            None => is_stored_and_ignored(&mention.event_id).await?,
+        };
+        if !is_mention_ignored {
+            read_receipts.thread_mentions.push(mention);
+        }
+    }
+
+    // The fully read marker isn't always on the same event as the receipt.
+    if let Some(event_id) = fully_read_event_id(room).await
+        && is_stored_and_ignored(&event_id).await?
+    {
+        read_receipts.add_pending(event_id);
+    }
+
+    let has_changed = prev_read_receipts != read_receipts;
+
+    if has_changed {
+        room.update_and_save_room_info(|mut room_info| {
+            room_info.set_read_receipts(read_receipts);
+            (room_info, RoomInfoNotableUpdateReasons::READ_RECEIPT)
+        })
+        .await?;
+    }
+
+    Ok(LeaveOutOutcome { has_changed, is_missing_events })
+}
+
+/// The outcome of [`leave_out_ignored_users`] for a room.
+pub(in super::super) struct LeaveOutOutcome {
+    /// Whether the read receipts or the unread counts changed.
+    pub has_changed: bool,
+
+    /// Whether some of the unread events, or the last read one, weren't in the
+    /// store. The unread counts may still include events of ignored users then.
+    pub is_missing_events: bool,
+}
+
+/// Load the events that [`leave_out_ignored_users`] missed in these rooms from
+/// the homeserver to recount the unread ones, unless none of the newly ignored
+/// users was ever in the room.
+///
+/// This takes care of ignoring several users in a row, since the first one
+/// already removes all events from the store.
+pub(in super::super) async fn recount_without_ignored_users(
+    client: WeakClient,
+    room_ids: Vec<OwnedRoomId>,
+    newly_ignored_users: HashSet<OwnedUserId>,
+) {
+    for room_id in room_ids {
+        let Some(client) = client.get() else { return };
+        let Some(room) = client.get_room(&room_id) else { continue };
+
+        if was_ever_in_room(&room, &newly_ignored_users).await
+            && let Some(event_cache) = client.event_cache()
+            && let Ok((room_event_cache, _drop_handles)) = event_cache.room(&room_id).await
+            && let Err(err) = room_event_cache.recount_unread_events().await
+        {
+            warn!(%room_id, "Failed to recount the unread events: {err}");
+        }
+    }
+}
+
+/// Is one of the users in the room, or was one of them in it before?
+async fn was_ever_in_room(room: &Room, user_ids: &HashSet<OwnedUserId>) -> bool {
+    /// Someone who ignores lots of users at once likely uses a block list, and
+    /// each request is only for one user.
+    const MAX_REQUESTS: usize = 5;
+
+    let keys = user_ids.iter().map(|user_id| user_id.as_str()).collect::<Vec<_>>();
+
+    if room
+        .get_state_events_for_keys(StateEventType::RoomMember, &keys)
+        .await
+        .is_ok_and(|members| !members.is_empty())
+    {
+        return true;
+    }
+
+    // Syncs only return the members who sent the latest events. It's not worth a
+    // request if there's nothing unread though.
+    if room.are_members_synced()
+        || room.num_unread_messages() == 0 && room.num_unread_notifications() == 0
+    {
+        return false;
+    }
+
+    for key in keys.into_iter().take(MAX_REQUESTS) {
+        let request = get_state_event_for_key::v3::Request::new(
+            room.room_id().to_owned(),
+            StateEventType::RoomMember,
+            key.to_owned(),
+        );
+        if room.client().send(request).await.is_ok() {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Get the event that the room's fully read marker is on.
+pub(super) async fn fully_read_event_id(room: &Room) -> Option<OwnedEventId> {
+    let marker = room.account_data_static::<FullyReadEventContent>().await.ok()??;
+
+    Some(marker.deserialize().ok()?.content.event_id)
 }
 
 trait ReadReceiptsExt {
@@ -702,19 +1015,24 @@ async fn try_find_stored_receipts<T>(
     T: EventFilter,
 {
     for receipt_type in ALL_RECEIPT_TYPES {
-        if let Some((event_id, _receipt)) =
+        if let Some((event_id, receipt)) =
             event_filter.stored_receipt_event_for_user(user_id, receipt_type).await
         {
             trace!(%event_id, "Found a dormant receipt in the store");
 
-            if read_receipts.latest_active.is_none() {
-                read_receipts.latest_active = Some(LatestReadReceipt { event_id });
-            } else {
+            match &mut read_receipts.latest_active {
+                None => {
+                    read_receipts.latest_active =
+                        Some(LatestReadReceipt { event_id, sender: None, time: receipt.ts });
+                }
+                Some(latest_active) if latest_active.event_id == event_id => {
+                    latest_active.time = latest_active.time.or(receipt.ts);
+                }
                 // This loop has already flagged a read receipt as the new
                 // `latest_active`. Extra read receipts can go to the pending
                 // receipts list, as they're lower priority, by the
                 // implementation notes above.
-                read_receipts.pending.push(event_id);
+                Some(_) => read_receipts.add_pending(event_id),
             }
         }
     }
@@ -726,6 +1044,9 @@ async fn try_find_stored_receipts<T>(
 ///
 /// Returns whether they need older events than the loaded ones.
 ///
+/// `is_receipt_available` tells whether the homeserver returns the event that a
+/// receipt is on, or `None` if we don't know that yet.
+///
 /// See this module's documentation for more information.
 #[instrument(skip_all, fields(room_id = %event_filter.room_id()))]
 pub(crate) async fn compute_unread_counts<T>(
@@ -733,6 +1054,7 @@ pub(crate) async fn compute_unread_counts<T>(
     receipt_event: Option<&ReceiptEventContent>,
     linked_chunk: &EventLinkedChunk,
     event_filter: &T,
+    is_receipt_available: impl Fn(&LatestReadReceipt) -> Option<bool>,
     read_receipts: &mut ReadReceipts,
 ) -> bool
 where
@@ -741,9 +1063,29 @@ where
     debug!(?read_receipts, "Starting");
 
     // If we don't have a latest active receipt for this timeline, try to reload
-    // one from the state store into the `ReadReceipts`.
-    if read_receipts.latest_active.is_none() {
+    // one from the state store into the `ReadReceipts`. That also has the time of
+    // the one that we have, which older versions didn't save.
+    if read_receipts.latest_active.as_ref().is_none_or(|receipt| receipt.time.is_none()) {
         try_find_stored_receipts(user_id, event_filter, read_receipts).await;
+    }
+
+    // If its event isn't loaded, that's usually older than the loaded ones. But if
+    // the homeserver doesn't return it, we can only go by the time.
+    let mut min_time = None;
+
+    if let Some(latest_active) = &read_receipts.latest_active
+        && let Some(time) = latest_active.time
+        && linked_chunk.find_event(&latest_active.event_id).is_none()
+    {
+        let is_available = is_receipt_available(latest_active);
+
+        if is_available == Some(false)
+            && let Some(receipt) = find_receipt_before(linked_chunk, event_filter, time)
+        {
+            read_receipts.replace_latest_active(receipt);
+        } else if is_available != Some(true) {
+            min_time = Some(time);
+        }
     }
 
     let better_receipt = select_best_receipt(
@@ -755,6 +1097,21 @@ where
         read_receipts.latest_active.as_ref().map(|latest_active| latest_active.event_id.as_ref()),
     );
 
+    let better_receipt = better_receipt.filter(|event_id| {
+        let is_better = min_time.is_none_or(|min_time| {
+            linked_chunk
+                .find_event(event_id)
+                .is_some_and(|(_pos, event)| event.timestamp() >= Some(min_time))
+        });
+
+        // It may still be better once we know more about the latest active one.
+        if !is_better {
+            read_receipts.add_pending(event_id.clone());
+        }
+
+        is_better
+    });
+
     if let Some(event_id) = better_receipt {
         // We've found the id of an event to which the receipt attaches. The
         // associated event may either come from the new batch of events
@@ -763,7 +1120,8 @@ where
 
         // First, save the event id as the latest one that has a read receipt.
         trace!(%event_id, "Saving a new active read receipt");
-        read_receipts.latest_active = Some(LatestReadReceipt { event_id: event_id.clone() });
+        read_receipts.latest_active =
+            linked_chunk.find_event(&event_id).and_then(|(_pos, event)| receipt_on(&event));
 
         // The event for the receipt is in the linked chunk, so we'll find it
         // and can count safely from here. Iterate backwards, so that only the
@@ -1088,6 +1446,28 @@ fn edited_event_id(event: &TimelineEvent) -> Option<OwnedEventId> {
         Some((RelationType::Replacement, edited_event_id)) => Some(edited_event_id),
         _ => None,
     }
+}
+
+/// Is the event in a thread, or is it an edit of an event that is?
+async fn is_in_thread(
+    event: &TimelineEvent,
+    store: &EventCacheStoreLockGuard,
+    room_id: &RoomId,
+) -> Result<bool> {
+    if extract_thread_root(event.raw()).is_some() {
+        return Ok(true);
+    }
+
+    let Some(edited_event_id) = edited_event_id(event) else { return Ok(false) };
+    let edited_event = store.find_event(room_id, &edited_event_id).await?;
+
+    Ok(edited_event.is_some_and(|event| extract_thread_root(event.raw()).is_some()))
+}
+
+/// Is it a state event? Unlike other events, the homeserver also returns those
+/// of ignored users.
+fn is_state_event(event: &TimelineEvent) -> bool {
+    matches!(event.raw().get_field::<IgnoredAny>("state_key"), Ok(Some(_)))
 }
 
 /// Does the event mention the user, going by its push actions?

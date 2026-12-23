@@ -23,6 +23,7 @@ use matrix_sdk_base::{
     RoomInfoNotableUpdateReasons,
     deserialized_responses::{AmbiguityChange, ThreadSummary},
     event_cache::Event,
+    read_receipts::LatestReadReceipt,
     sync::Timeline,
 };
 use ruma::{
@@ -293,6 +294,26 @@ impl RoomEventCache {
     /// its threads.
     pub(super) async fn update_read_receipts(&self) -> Result<()> {
         self.inner.state.write().await?.update_read_receipts(None, &[]).await
+    }
+
+    /// Load older events until the room's unread counts are complete.
+    pub(super) async fn recount_unread_events(&self) -> Result<()> {
+        self.inner.state.read().await?.set_needs_older_events(true);
+        Ok(())
+    }
+
+    /// See [`RoomEventCacheState::is_receipt_available`].
+    pub(super) async fn is_receipt_available(&self, receipt: &LatestReadReceipt) -> Option<bool> {
+        self.inner.state.read().await.ok()?.is_receipt_available(receipt)
+    }
+
+    /// See [`StateLockWriteGuard::set_checked_receipt`].
+    pub(super) async fn set_checked_receipt(
+        &self,
+        event_id: OwnedEventId,
+        is_available: bool,
+    ) -> Result<()> {
+        self.inner.state.write().await?.set_checked_receipt(event_id, is_available).await
     }
 
     /// Stop counting the mentions in the given events as unread, including the

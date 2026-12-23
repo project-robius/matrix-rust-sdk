@@ -33,6 +33,15 @@ pub struct LatestReadReceipt {
     /// The id of the event the read receipt is referring to. (Not the read
     /// receipt event id.)
     pub event_id: OwnedEventId,
+
+    /// Who sent that event, if we know. Unlike the event itself, this is still
+    /// there after the event cache was cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<OwnedUserId>,
+
+    /// When that event was sent, or if we never had it, when the user read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<MilliSecondsSinceUnixEpoch>,
 }
 
 /// A mention of the user in a thread that they haven't read yet.
@@ -161,6 +170,31 @@ impl ReadReceipts {
     /// read receipt covers it (see [`Self::seen_mentions`]).
     pub fn has_seen_mentions_in(&self, event_id: &EventId) -> bool {
         self.seen_mentions.iter().any(|seen| seen == event_id)
+    }
+
+    /// Replace [`Self::latest_active`] by a receipt on a different event, since
+    /// the homeserver doesn't return its current one.
+    ///
+    /// The current one is only [`Self::pending`] from then on, so that it's used
+    /// again if it ever shows up.
+    pub fn replace_latest_active(&mut self, receipt: LatestReadReceipt) {
+        if let Some(replaced) = self.latest_active.replace(receipt) {
+            self.add_pending(replaced.event_id);
+        }
+    }
+
+    /// Add an event to [`Self::pending`], unless it's in there already.
+    pub fn add_pending(&mut self, event_id: OwnedEventId) {
+        if !self.pending.iter().any(|pending| *pending == event_id) {
+            self.pending.push(event_id);
+        }
+    }
+
+    /// Get the event to go by instead of the given one while that's in
+    /// [`Self::pending`], i.e. the one that [`Self::latest_active`] is on.
+    pub fn stand_in_for_pending(&self, event_id: &EventId) -> Option<&EventId> {
+        self.pending.iter().find(|pending| *pending == event_id)?;
+        self.latest_active.as_ref().map(|receipt| &*receipt.event_id)
     }
 }
 

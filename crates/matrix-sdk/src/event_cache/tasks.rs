@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    mem::replace,
     ops::ControlFlow,
     sync::{Arc, Weak},
 };
@@ -59,12 +60,17 @@ pub(super) async fn ignore_user_list_update_task(
         // the first update is always the ignore user list being loaded from the
         // store in `BaseClient::activate`, not an actual change made by the
         // user: skip it.
-        let _ = ignore_user_list_stream.next().await;
+        let ignored_users = ignore_user_list_stream.next().await;
+        let mut ignored_users = ignored_users.into_iter().flatten().collect::<HashSet<_>>();
 
-        while ignore_user_list_stream.next().await.is_some() {
+        while let Some(new_ignored_users) = ignore_user_list_stream.next().await {
             info!("Received an ignore user list change");
 
-            if let Err(err) = inner.clear_all_rooms().await {
+            let prev_ignored_users =
+                replace(&mut ignored_users, new_ignored_users.into_iter().collect());
+            let newly_ignored_users = &ignored_users - &prev_ignored_users;
+
+            if let Err(err) = inner.clear_all_rooms(&newly_ignored_users).await {
                 error!("when clearing room storage after ignore user list change: {err}");
             }
         }

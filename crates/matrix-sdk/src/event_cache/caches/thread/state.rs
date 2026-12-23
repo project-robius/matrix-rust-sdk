@@ -538,6 +538,8 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
             receipt_event,
             &self.state.thread_linked_chunk,
             &event_filter,
+            // Nothing loads older events of a thread to count its unread ones.
+            |_receipt| Some(true),
             &mut read_receipts,
         )
         .await;

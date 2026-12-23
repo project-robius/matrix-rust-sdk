@@ -28,7 +28,7 @@
 #![forbid(missing_docs)]
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     num::NonZeroUsize,
     ops::Deref,
@@ -48,7 +48,8 @@ use matrix_sdk_base::{
     sync::RoomUpdates,
     task_monitor::BackgroundTaskHandle,
 };
-use ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId};
+use matrix_sdk_common::executor::spawn;
+use ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId};
 use tokio::sync::{
     OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock,
     broadcast::{Receiver, Sender, channel},
@@ -95,7 +96,10 @@ pub use self::{
     search_backfill::SearchBackfillStrategy,
 };
 use self::{
-    caches::{Caches, room::RoomEventCacheLinkedChunkUpdate, subscriber::AutoShrinkMessage},
+    caches::{
+        Caches, read_receipts::recount_without_ignored_users,
+        room::RoomEventCacheLinkedChunkUpdate, subscriber::AutoShrinkMessage,
+    },
     states::StateLock,
 };
 
@@ -599,7 +603,7 @@ impl EventCache {
     ///
     /// This will notify any live observers that the room has been cleared.
     pub async fn clear_all_rooms(&self) -> Result<()> {
-        self.inner.clear_all_rooms().await
+        self.inner.clear_all_rooms(&HashSet::new()).await
     }
 
     /// Subscribe to room _generic_ updates.
@@ -752,7 +756,10 @@ impl EventCacheInner {
     }
 
     /// Clears all the rooms' data.
-    async fn clear_all_rooms(&self) -> Result<()> {
+    ///
+    /// `newly_ignored_users` are the users that the user started to ignore, if
+    /// that's the reason for it.
+    async fn clear_all_rooms(&self, newly_ignored_users: &HashSet<OwnedUserId>) -> Result<()> {
         // Okay, here's where things get delicate.
         //
         // On the one hand, `by_room` may include storage for _some_ caches that
@@ -783,7 +790,18 @@ impl EventCacheInner {
         let caches_for_all_rooms = self.by_room.write().await;
 
         // Then, we can clear and reload the states for all the rooms.
-        self.state.clear_and_reload(&caches_for_all_rooms, None).await?;
+        let rooms_to_recount = self
+            .state
+            .clear_and_reload(&caches_for_all_rooms, None, &self.client()?, newly_ignored_users)
+            .await?;
+
+        if !rooms_to_recount.is_empty() {
+            spawn(recount_without_ignored_users(
+                self.client.clone(),
+                rooms_to_recount,
+                newly_ignored_users.clone(),
+            ));
+        }
 
         Ok(())
     }

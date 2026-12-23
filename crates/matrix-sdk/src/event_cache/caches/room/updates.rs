@@ -29,7 +29,8 @@ use super::super::TimelineVectorDiffs;
 /// An update related to events happened in a room.
 #[derive(Debug, Clone)]
 pub enum RoomEventCacheUpdate {
-    /// The fully read marker has moved to a different event.
+    /// The fully read marker has moved to a different event, or the event to go
+    /// by instead has changed since the homeserver doesn't return this one.
     MoveReadMarkerTo {
         /// Event at which the read marker is now pointing.
         event_id: OwnedEventId,

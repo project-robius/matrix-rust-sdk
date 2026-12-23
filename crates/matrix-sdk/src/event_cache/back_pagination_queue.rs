@@ -41,14 +41,14 @@ use std::{
     collections::{BinaryHeap, HashMap},
     num::NonZeroUsize,
     ops::ControlFlow,
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, Ordering as AtomicOrdering},
-    },
+    sync::{Arc, Weak},
 };
 
 use matrix_sdk_base::{RoomState, locks::Mutex, task_monitor::TaskMonitor};
-use matrix_sdk_common::executor::{AbortOnDrop, JoinHandleExt as _, spawn};
+use matrix_sdk_common::{
+    BoxFuture,
+    executor::{AbortOnDrop, JoinHandleExt as _, spawn},
+};
 use ruma::OwnedRoomId;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -83,6 +83,9 @@ pub(crate) enum Priority {
 /// by `limit`, the start of the timeline, or cancellation.
 pub(crate) type StopCondition = Box<dyn FnMut(&BackPaginationOutcome) -> ControlFlow<()> + Send>;
 
+/// Whether a [`BackPaginationRequest`] is still needed.
+pub(crate) type NeedCondition = Box<dyn FnMut() -> BoxFuture<'static, bool> + Send>;
+
 /// A request to back-paginate one room, enqueued on the
 /// [`BackPaginationQueue`].
 pub(crate) struct BackPaginationRequest {
@@ -90,10 +93,11 @@ pub(crate) struct BackPaginationRequest {
     pub room_id: OwnedRoomId,
     /// Scheduling priority.
     pub priority: Priority,
-    /// If set, the request only runs while this is true. Unlike `stop`, it's
-    /// also checked before the first pagination, since a sync may bring the
-    /// missing events while the request is queued.
-    pub is_needed: Option<Arc<AtomicBool>>,
+    /// If set, the request only runs while this returns true. Unlike `stop`,
+    /// it's also checked before the first pagination, since a sync may bring
+    /// the missing events while the request is queued, and once more after the
+    /// last one.
+    pub is_needed: Option<NeedCondition>,
     /// When to stop.
     pub stop: StopCondition,
     /// Number of events to request per pagination.
@@ -633,16 +637,21 @@ async fn run_request(
     };
 
     let mut paginations = 0usize;
+    let mut end_reason = None;
 
     let reason = loop {
         if token.is_cancelled() {
             break BackPaginationStopReason::Cancelled;
         }
 
-        if let Some(is_needed) = &request.is_needed
-            && !is_needed.load(AtomicOrdering::Relaxed)
+        if let Some(is_needed) = &mut request.is_needed
+            && !is_needed().await
         {
             break BackPaginationStopReason::StopConditionMet;
+        }
+
+        if let Some(end_reason) = end_reason {
+            break end_reason;
         }
 
         let outcome = match pagination.run_backwards_once(request.batch_size).await {
@@ -659,20 +668,19 @@ async fn run_request(
             break BackPaginationStopReason::StopConditionMet;
         }
 
-        if outcome.reached_start {
-            break BackPaginationStopReason::ReachedTimelineStart;
-        }
-
-        // A batch from the network is also empty if we already had all of its
-        // events, i.e. it closed a gap, so there's more to load from the store.
-        if outcome.events.is_empty() && !outcome.from_network {
-            break BackPaginationStopReason::NoDataAvailable;
-        }
-
         paginations += request.limit.count(&outcome);
-        if request.limit.is_reached(paginations) {
-            break BackPaginationStopReason::LimitReached;
-        }
+
+        end_reason = if outcome.reached_start {
+            Some(BackPaginationStopReason::ReachedTimelineStart)
+        } else if outcome.events.is_empty() && !outcome.from_network {
+            // A batch from the network is also empty if we already had all of its
+            // events, i.e. it closed a gap, so there's more to load from the store.
+            Some(BackPaginationStopReason::NoDataAvailable)
+        } else if request.limit.is_reached(paginations) {
+            Some(BackPaginationStopReason::LimitReached)
+        } else {
+            None
+        };
     };
 
     debug!(?reason, "back-pagination run finished");

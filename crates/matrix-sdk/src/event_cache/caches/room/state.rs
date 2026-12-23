@@ -29,6 +29,7 @@ use matrix_sdk_base::{
         ChunkContent, ChunkIdentifierGenerator, LinkedChunkId, OwnedLinkedChunkId, Position,
         Update, lazy_loader,
     },
+    read_receipts::LatestReadReceipt,
     serde_helpers::{extract_redaction_target, extract_transaction_id},
     sync::Timeline,
 };
@@ -63,11 +64,12 @@ use super::{
         pagination::SharedPaginationStatus,
         read_receipts::{
             MaybeReceiptEventContent, RoomReadReceiptEventFilter, compute_unread_counts,
-            paginate_for_read_receipt, update_thread_mentions, update_thread_mentions_gap,
+            fully_read_event_id, paginate_for_read_receipt, update_thread_mentions,
+            update_thread_mentions_gap,
         },
         subscriber::SubscribersHandle,
     },
-    RFindMapOutcome, RoomEventCacheUpdateSender, sort_positions_descending,
+    RFindMapOutcome, RoomEventCacheUpdate, RoomEventCacheUpdateSender, sort_positions_descending,
 };
 #[cfg(feature = "e2e-encryption")]
 use crate::event_cache::redecryptor;
@@ -120,6 +122,10 @@ pub struct RoomEventCacheState {
     /// Whether the unread counts need older events than the loaded ones, as of
     /// their latest update. See [`paginate_for_read_receipt`].
     needs_older_events: Arc<AtomicBool>,
+
+    /// The event that the latest active receipt is on, and whether the
+    /// homeserver returned it, if we had to ask for it.
+    checked_receipt: Option<(OwnedEventId, bool)>,
 }
 
 impl RoomEventCacheState {
@@ -201,7 +207,11 @@ impl RoomEventCacheState {
         let needs_older_events = Arc::new(AtomicBool::new(has_gap));
 
         if has_gap && let Some(back_pagination_queue) = &back_pagination_queue {
-            paginate_for_read_receipt(back_pagination_queue, &room_id, needs_older_events.clone());
+            paginate_for_read_receipt(
+                back_pagination_queue,
+                &weak_room,
+                needs_older_events.clone(),
+            );
         }
 
         Ok(RoomEventCacheState {
@@ -221,12 +231,65 @@ impl RoomEventCacheState {
             subscribers_handle: Default::default(),
             back_pagination_queue,
             needs_older_events,
+            checked_receipt: None,
         })
     }
 
     /// Return a read-only reference to the underlying room linked chunk.
     pub fn room_linked_chunk(&self) -> &EventLinkedChunk {
         &self.room_linked_chunk
+    }
+
+    /// Whether the unread counts need older events than the loaded ones.
+    pub fn needs_older_events(&self) -> bool {
+        self.needs_older_events.load(Ordering::Relaxed)
+    }
+
+    /// Set whether the unread counts need older events than the loaded ones, and
+    /// start loading them if so.
+    pub fn set_needs_older_events(&self, needs_older_events: bool) {
+        // A back-pagination that's already running goes by this too.
+        self.needs_older_events.store(needs_older_events, Ordering::Relaxed);
+
+        if needs_older_events && let Some(back_pagination_queue) = &self.back_pagination_queue {
+            paginate_for_read_receipt(
+                back_pagination_queue,
+                &self.weak_room,
+                self.needs_older_events.clone(),
+            );
+        }
+    }
+
+    /// Does the homeserver return the event that this receipt is on? `None` if
+    /// we have to ask it first.
+    ///
+    /// It doesn't return the events of ignored users. If the user read one of
+    /// those last, then all the events would count as unread without it.
+    pub fn is_receipt_available(&self, receipt: &LatestReadReceipt) -> Option<bool> {
+        if let Some((event_id, is_available)) = &self.checked_receipt
+            && *event_id == receipt.event_id
+        {
+            return Some(*is_available);
+        }
+
+        let ignored_users =
+            self.weak_room.get()?.client().subscribe_to_ignore_user_list_changes().get();
+
+        match &receipt.sender {
+            _ if ignored_users.is_empty() => Some(true),
+            Some(sender) => Some(!ignored_users.contains(sender)),
+            None => None,
+        }
+    }
+
+    /// Send the fully read marker to observers again, since the event to go by
+    /// instead of an unavailable one may have changed.
+    pub async fn resend_read_marker(&self) {
+        if let Some(room) = self.weak_room.get()
+            && let Some(event_id) = fully_read_event_id(&room).await
+        {
+            self.update_sender.send(RoomEventCacheUpdate::MoveReadMarkerTo { event_id }, None);
+        }
     }
 }
 
@@ -399,6 +462,9 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 
             ReloadPreprocessing::None => {}
         }
+
+        // This may be different now, e.g. if the user ignored someone.
+        self.state.checked_receipt = None;
 
         self.shrink_to_last_reloaded_chunk().await?;
 
@@ -790,6 +856,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             receipt_event,
             &self.state.room_linked_chunk,
             &event_filter,
+            |receipt| self.state.is_receipt_available(receipt),
             &mut read_receipts,
         )
         .await;
@@ -817,6 +884,11 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             }
         }
 
+        // The read marker goes by the latest active receipt if that replaced its own
+        // event.
+        let has_read_marker_moved = !read_receipts.pending.is_empty()
+            && prev_read_receipts.latest_active != read_receipts.latest_active;
+
         if prev_read_receipts != read_receipts {
             // The read receipt has changed! Do a little dance to update the
             // `RoomInfo` in the state store, and then in the room itself, so
@@ -833,19 +905,24 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             }
         }
 
-        // A back-pagination that's already running goes by this too.
-        self.state.needs_older_events.store(needs_older_events, Ordering::Relaxed);
-
-        if needs_older_events && let Some(back_pagination_queue) = &self.state.back_pagination_queue
-        {
-            paginate_for_read_receipt(
-                back_pagination_queue,
-                &self.state.room_id,
-                self.state.needs_older_events.clone(),
-            );
+        if has_read_marker_moved {
+            self.state.resend_read_marker().await;
         }
 
+        self.state.set_needs_older_events(needs_older_events);
+
         Ok(())
+    }
+
+    /// Set whether the homeserver returned the event that the latest active
+    /// receipt is on, and update the unread counts accordingly.
+    pub async fn set_checked_receipt(
+        &mut self,
+        event_id: OwnedEventId,
+        is_available: bool,
+    ) -> Result<(), EventCacheError> {
+        self.state.checked_receipt = Some((event_id, is_available));
+        self.update_read_receipts(None, &[]).await
     }
 
     /// Replaces a single event, be it saved in memory or in the store.

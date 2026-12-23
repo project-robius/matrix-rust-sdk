@@ -15,7 +15,7 @@
 //! This module handles the state of the [`EventCache`].
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     ops::{Deref, DerefMut},
     sync::Arc,
@@ -27,9 +27,9 @@ use matrix_sdk_base::{
     timer,
     tracing_timer::TracingTimer,
 };
-use ruma::{OwnedEventId, OwnedRoomId, RoomId};
+use ruma::{OwnedEventId, OwnedRoomId, OwnedUserId, RoomId};
 use tokio::sync::{Mutex, RwLock, RwLockMappedWriteGuard, RwLockReadGuard, RwLockWriteGuard};
-use tracing::{instrument, trace};
+use tracing::{error, instrument, trace};
 
 use super::{
     CachesByRoom, EventCacheError, EventsOrigin, Result,
@@ -37,10 +37,12 @@ use super::{
         TimelineVectorDiffs,
         event_focused::{EventFocusedCacheKey, EventFocusedCacheState},
         pinned_events::PinnedEventsCacheState,
+        read_receipts::leave_out_ignored_users,
         room::{self, RoomEventCacheState},
         thread::{self, ThreadEventCacheState},
     },
 };
+use crate::Client;
 
 pub(in super::super) mod selectors;
 
@@ -248,12 +250,18 @@ impl StateLock {
     /// The `caches_for_all_rooms_exclusive_lock_guard` argument ensures an
     /// exclusive lock over all the caches has been acquired. This is required
     /// to ensure safety for this method.
+    ///
+    /// The read receipts and unread counts of the `client`'s rooms leave out the
+    /// `newly_ignored_users` afterwards. Returns the rooms where they may not,
+    /// since the store didn't have all of the necessary events.
     #[instrument(skip_all)]
     pub(super) async fn clear_and_reload(
         &self,
         _caches_for_all_rooms_exclusive_lock_guard: &RwLockWriteGuard<'_, CachesByRoom>,
         room_id: Option<&RoomId>,
-    ) -> Result<()> {
+        client: &Client,
+        newly_ignored_users: &HashSet<OwnedUserId>,
+    ) -> Result<Vec<OwnedRoomId>> {
         let tracing_timer = timer!("`clear_and_reload` lock");
 
         let state_guard = self.inner.locked_state.write().await;
@@ -265,6 +273,14 @@ impl StateLock {
                 store: store_guard,
                 tracing_timer,
             },
+        };
+
+        // The homeserver won't return the events of these users again, so this
+        // is the last time that we can look them up.
+        let rooms_to_recount = if newly_ignored_users.is_empty() {
+            Vec::new()
+        } else {
+            guard.leave_out_ignored_users(client, newly_ignored_users).await
         };
 
         // Clear all the events.
@@ -281,7 +297,7 @@ impl StateLock {
             EventCacheStoreLockGuard::clear_dirty(&guard.store);
         }
 
-        Ok(())
+        Ok(rooms_to_recount)
     }
 
     /// Clear all stored events and remove the cached state for a single room.
@@ -512,6 +528,43 @@ impl<'state> ReloadableStateLockWriteGuard<'state> {
             store: self.store,
             tracing_timer: Some(self.tracing_timer),
         }
+    }
+
+    /// Call [`leave_out_ignored_users`] for all rooms, and return the ones that
+    /// missed some events for it.
+    async fn leave_out_ignored_users(
+        &self,
+        client: &Client,
+        newly_ignored_users: &HashSet<OwnedUserId>,
+    ) -> Vec<OwnedRoomId> {
+        let mut rooms_to_recount = Vec::new();
+
+        for room in client.joined_rooms() {
+            let room_id = room.room_id();
+            let room_state =
+                self.state.by_room.get(room_id).and_then(|states| states.room.as_ref());
+
+            match leave_out_ignored_users(&room, &self.store, newly_ignored_users).await {
+                Ok(outcome) => {
+                    if outcome.has_changed
+                        && let Some(room_state) = room_state
+                    {
+                        room_state.resend_read_marker().await;
+                    }
+
+                    // If the counts weren't complete before, loading older events for them has
+                    // already started.
+                    if outcome.is_missing_events
+                        && !room_state.is_some_and(RoomEventCacheState::needs_older_events)
+                    {
+                        rooms_to_recount.push(room_id.to_owned());
+                    }
+                }
+                Err(error) => error!(%room_id, ?error, "Failed to update the read receipts"),
+            }
+        }
+
+        rooms_to_recount
     }
 
     async fn reload(
