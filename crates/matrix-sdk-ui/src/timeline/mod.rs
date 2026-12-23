@@ -1018,6 +1018,29 @@ impl Timeline {
         Ok(true)
     }
 
+    /// Get the thread and the event of the receipt that
+    /// [`Self::send_single_receipt`] would send, or `None` if it wouldn't send
+    /// one.
+    ///
+    /// This is for sending a receipt in another way, e.g. once there's a
+    /// connection again.
+    pub async fn receipt_target(
+        &self,
+        receipt_type: ReceiptType,
+        event_id: &EventId,
+    ) -> Option<(ReceiptThread, OwnedEventId)> {
+        let thread = self.controller.infer_thread_for_read_receipt(&receipt_type);
+
+        match self
+            .controller
+            .should_send_receipt(&receipt_type, &thread, event_id, false)
+            .await
+        {
+            SendReceiptDecision::SendTo(event_id) => Some((thread, event_id)),
+            SendReceiptDecision::DoNotSend => None,
+        }
+    }
+
     /// Send the given receipts.
     ///
     /// This uses [`Room::send_multiple_receipts`] internally, but checks first
