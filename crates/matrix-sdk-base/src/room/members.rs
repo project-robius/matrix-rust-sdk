@@ -39,7 +39,7 @@ use super::Room;
 use crate::{
     MinimalRoomMemberEvent, StateChanges, StateStore, StoreError,
     deserialized_responses::{DisplayName, MemberEvent},
-    store::{Result as StoreResult, StateStoreExt, ambiguity_map::is_display_name_ambiguous},
+    store::{Result as StoreResult, StateStoreExt},
 };
 
 impl Room {
@@ -107,7 +107,10 @@ impl Room {
         #[cfg(not(feature = "unstable-msc4426"))]
         let (member_events, mut profiles) = future::try_join(member_events, profiles).await?;
 
-        let display_names = member_events.iter().map(|e| e.display_name()).collect::<Vec<_>>();
+        let display_names = member_events
+            .iter()
+            .map(|e| member_display_name(e, profiles.get(e.user_id())))
+            .collect::<Vec<_>>();
         let room_info = self.member_room_info(&display_names).await?;
 
         let mut members = Vec::with_capacity(member_events.len());
@@ -206,7 +209,7 @@ impl Room {
         let has_left = *event.membership() == MembershipState::Leave;
         let profile = profile.or(fallback_profile.filter(|_| has_left));
 
-        let display_name = event.display_name();
+        let display_name = member_display_name(&event, profile.as_ref());
         let room_info = self.member_room_info(slice::from_ref(&display_name)).await?;
 
         Ok(Some(RoomMember::from_parts(
@@ -304,8 +307,8 @@ pub struct RoomMember {
 impl RoomMember {
     /// Build a member from its parts.
     ///
-    /// `display_name` must be the value returned by
-    /// [`MemberEvent::display_name`] for this `event`.
+    /// `display_name` must be the value returned by [`member_display_name`] for
+    /// this `event` and `profile`.
     pub(crate) fn from_parts(
         event: MemberEvent,
         profile: Option<MinimalRoomMemberEvent>,
@@ -322,9 +325,11 @@ impl RoomMember {
         } = room_info;
 
         let user_id = event.user_id().to_owned();
-        let display_name_ambiguous = users_display_names
-            .get(display_name)
-            .is_some_and(|s| is_display_name_ambiguous(display_name, s));
+        // Former members aren't among the users of their display name.
+        let display_name_ambiguous = display_name.is_inherently_ambiguous()
+            || users_display_names
+                .get(display_name)
+                .is_some_and(|s| s.iter().any(|other_user_id| *other_user_id != user_id));
         let is_ignored = ignored_users.as_ref().is_some_and(|s| s.contains(event.user_id()));
         let is_service_member = service_members.as_ref().is_some_and(|s| s.contains(&user_id));
 
@@ -539,6 +544,20 @@ impl RoomMember {
     /// Is the room member a service member.
     pub fn is_service_member(&self) -> bool {
         self.is_service_member
+    }
+}
+
+/// The display name of the member with the given event and profile, to compare
+/// it to the ones of other members.
+fn member_display_name(
+    event: &MemberEvent,
+    profile: Option<&MinimalRoomMemberEvent>,
+) -> DisplayName {
+    match profile {
+        Some(profile) => DisplayName::new(
+            profile.content.displayname.as_deref().unwrap_or_else(|| event.user_id().localpart()),
+        ),
+        None => event.display_name(),
     }
 }
 
