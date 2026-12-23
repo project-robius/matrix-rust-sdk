@@ -806,7 +806,7 @@ impl RoomSendQueue {
                 continue;
             }
 
-            let (queued_request, cancel_upload_rx) = match queue.peek_next_to_send().await {
+            let (queued_request, cancel_rx) = match queue.peek_next_to_send().await {
                 Ok(Some(request)) => request,
 
                 Ok(None) => {
@@ -884,8 +884,22 @@ impl RoomSendQueue {
                     Default::default()
                 };
 
-            match Self::handle_request(&room, queued_request, cancel_upload_rx, http_progress).await
-            {
+            let result =
+                Self::handle_request(&room, queued_request, cancel_rx, http_progress).await;
+
+            if !matches!(result, Ok((Some(_), _))) && queue.is_cancelled(&txn_id).await {
+                // Observers think that a cancelled event is gone, so don't tell
+                // them that it couldn't be sent. If the cause affects the next
+                // request too, they'll hear about that one.
+                if let Err(err) = result {
+                    debug!(txn_id = %txn_id, "a cancelled event couldn't be sent: {err}");
+                }
+
+                queue.mark_as_not_being_sent(&txn_id).await;
+                continue;
+            }
+
+            match result {
                 Ok((Some(parent_key), encryption_info)) => match queue
                     .mark_as_sent(&txn_id, parent_key.clone())
                     .await
@@ -1215,7 +1229,7 @@ impl RoomSendQueue {
     async fn handle_request(
         room: &Room,
         request: QueuedRequest,
-        cancel_upload_rx: Option<oneshot::Receiver<()>>,
+        cancel_rx: Option<oneshot::Receiver<()>>,
         progress: Option<SharedObservable<TransmissionProgress>>,
     ) -> Result<(Option<SentRequestKey>, Option<EncryptionInfo>), crate::Error> {
         match request.kind {
@@ -1229,10 +1243,12 @@ impl RoomSendQueue {
                     .map_err(|err| crate::Error::UnknownError(Box::new(err)))?
                     .into_raw();
 
+                let event_progress = SharedObservable::new(TransmissionProgress::default());
                 let future = room
                     .send_raw(&event_type, &event)
                     .with_transaction_id(&request.transaction_id)
-                    .with_request_config(RequestConfig::short_retry());
+                    .with_request_config(RequestConfig::short_retry())
+                    .with_send_progress_observable(event_progress.clone());
 
                 #[cfg(feature = "unstable-msc4354")]
                 let future = match sticky_duration {
@@ -1242,7 +1258,15 @@ impl RoomSendQueue {
                     None => future,
                 };
 
-                let result = future.await?;
+                let result = tokio::select! {
+                    biased;
+
+                    _ = wait_until_stoppable(cancel_rx, event_progress) => {
+                        return Ok((None, None));
+                    }
+
+                    result = future.into_future() => result?,
+                };
 
                 trace!(txn_id = %request.transaction_id, event_id = %result.response.event_id, "event successfully sent");
 
@@ -1345,11 +1369,7 @@ impl RoomSendQueue {
                 };
 
                 let wait_for_cancel = async move {
-                    if let Some(rx) = cancel_upload_rx {
-                        rx.await
-                    } else {
-                        std::future::pending().await
-                    }
+                    if let Some(rx) = cancel_rx { rx.await } else { std::future::pending().await }
                 };
 
                 tokio::select! {
@@ -1464,6 +1484,33 @@ impl RoomSendQueue {
     }
 }
 
+/// Waits until an event that's being sent gets cancelled, and until the server
+/// can't receive it anymore if this stops sending it.
+///
+/// Once the whole event has left this device, the server may have received it,
+/// so it takes the server's answer to know whether the event must be redacted.
+/// If there's none, sending stops before the next try.
+async fn wait_until_stoppable(
+    cancel_rx: Option<oneshot::Receiver<()>>,
+    progress: SharedObservable<TransmissionProgress>,
+) {
+    if let Some(cancel_rx) = cancel_rx
+        && cancel_rx.await.is_ok()
+    {
+        let mut progress = progress.subscribe_reset();
+
+        // Each try adds the size of the event to the total before it sends
+        // anything.
+        while let Some(progress) = progress.next().await {
+            if progress.current < progress.total {
+                return;
+            }
+        }
+    }
+
+    std::future::pending().await
+}
+
 fn send_update(
     global_update_sender: &broadcast::Sender<SendQueueUpdate>,
     update_sender: &broadcast::Sender<RoomSendQueueUpdate>,
@@ -1549,19 +1596,16 @@ struct BeingSentInfo {
     /// Transaction id of the thing being sent.
     transaction_id: OwnedTransactionId,
 
-    /// For an upload request, a trigger to cancel the upload before it
-    /// completes.
-    cancel_upload: Option<oneshot::Sender<()>>,
+    /// For an event or an upload, a trigger to cancel it before it completes.
+    cancel: Option<oneshot::Sender<()>>,
 }
 
 impl BeingSentInfo {
-    /// Aborts the upload, if a trigger is available.
-    ///
-    /// Consumes the object because the sender is a oneshot and will be consumed
-    /// upon sending.
-    fn cancel_upload(self) -> bool {
-        if let Some(cancel_upload) = self.cancel_upload {
-            let _ = cancel_upload.send(());
+    /// Cancels the event or the upload, if a trigger is available that hasn't
+    /// been used yet.
+    fn cancel(&mut self) -> bool {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
             true
         } else {
             false
@@ -1708,17 +1752,17 @@ impl QueueStorage {
         // wedged request is either manually unwedged or removed (both of which
         // will wake up the sending task).
         if let Some(request) = queued_requests.first().filter(|queued| !queued.is_wedged()) {
-            let (cancel_upload_tx, cancel_upload_rx) =
-                if matches!(request.kind, QueuedRequestKind::MediaUpload { .. }) {
+            let (cancel_tx, cancel_rx) = match request.kind {
+                QueuedRequestKind::Event { .. } | QueuedRequestKind::MediaUpload { .. } => {
                     let (tx, rx) = oneshot::channel();
                     (Some(tx), Some(rx))
-                } else {
-                    Default::default()
-                };
+                }
+                QueuedRequestKind::Redaction { .. } => Default::default(),
+            };
 
             let prev = guard.being_sent.replace(BeingSentInfo {
                 transaction_id: request.transaction_id.clone(),
-                cancel_upload: cancel_upload_tx,
+                cancel: cancel_tx,
             });
 
             if let Some(prev) = prev {
@@ -1728,7 +1772,7 @@ impl QueueStorage {
                 );
             }
 
-            Ok(Some((request.clone(), cancel_upload_rx)))
+            Ok(Some((request.clone(), cancel_rx)))
         } else {
             Ok(None)
         }
@@ -1857,14 +1901,14 @@ impl QueueStorage {
         transaction_id: &TransactionId,
         reason: Option<String>,
     ) -> Result<bool, RoomSendQueueStorageError> {
-        let guard = self.store.lock().await;
+        let mut guard = self.store.lock().await;
+        let client = guard.client()?;
 
-        if guard.being_sent.as_ref().map(|info| info.transaction_id.as_ref())
-            == Some(transaction_id)
+        if let Some(being_sent) =
+            guard.being_sent.as_mut().filter(|info| info.transaction_id == transaction_id)
         {
             // Save the intent to redact the event.
-            guard
-                .client()?
+            client
                 .state_store()
                 .save_dependent_queued_request(
                     &self.room_id,
@@ -1875,18 +1919,32 @@ impl QueueStorage {
                 )
                 .await?;
 
+            // If this can still be stopped, there will be nothing to redact.
+            being_sent.cancel();
+
             return Ok(true);
         }
 
-        let removed = guard
-            .client()?
-            .state_store()
-            .remove_send_queue_request(&self.room_id, transaction_id)
-            .await?;
+        let removed =
+            client.state_store().remove_send_queue_request(&self.room_id, transaction_id).await?;
 
         self.thumbnail_file_sizes.lock().remove(transaction_id);
 
         Ok(removed)
+    }
+
+    /// See the [`is_cancelled`] function.
+    async fn is_cancelled(&self, transaction_id: &TransactionId) -> bool {
+        let guard = self.store.lock().await;
+        let Ok(client) = guard.client() else { return false };
+
+        match client.state_store().load_dependent_queued_requests(&self.room_id).await {
+            Ok(dependent_requests) => is_cancelled(&dependent_requests, transaction_id),
+            Err(err) => {
+                warn!("error when checking whether an event was cancelled: {err}");
+                false
+            }
+        }
     }
 
     /// Replace an event that has been sent with [`Self::push`] with the given
@@ -2316,6 +2374,7 @@ impl QueueStorage {
         let store = client.state_store();
 
         let queued_requests = store.load_send_queue_requests(&self.room_id).await?;
+        let dependent_requests = store.load_dependent_queued_requests(&self.room_id).await?;
 
         // Media upload requests aren't returned as echoes themselves (the media
         // event, represented as a dependent request, is), so carry their send
@@ -2335,6 +2394,12 @@ impl QueueStorage {
             Some(LocalEcho {
                 transaction_id: queued.transaction_id.clone(),
                 content: match queued.kind {
+                    QueuedRequestKind::Event { .. }
+                        if is_cancelled(&dependent_requests, &queued.transaction_id) =>
+                    {
+                        LocalEchoContent::Cancelled
+                    }
+
                     QueuedRequestKind::Event { content, extra_content, .. } => {
                         LocalEchoContent::Event {
                             serialized_event: upload::merge_extra_content(content, extra_content)
@@ -2373,10 +2438,8 @@ impl QueueStorage {
             })
         });
 
-        let dependent_requests = store.load_dependent_queued_requests(&self.room_id).await?;
-
         let reactions_and_medias =
-            dependent_requests.into_iter().filter_map(|dep| match dep.kind {
+            dependent_requests.iter().cloned().filter_map(|dep| match dep.kind {
                 DependentQueuedRequestKind::EditEvent { .. } => {
                     // TODO: reflect local edits too?
                     None
@@ -2728,15 +2791,18 @@ impl QueueStorage {
                 } else {
                     // The parent event is still local (sending must have
                     // failed); redact the local echo.
+                    let transaction_id = dependent_request.parent_transaction_id;
                     let removed = store
-                        .remove_send_queue_request(
-                            &self.room_id,
-                            &dependent_request.parent_transaction_id,
-                        )
+                        .remove_send_queue_request(&self.room_id, &transaction_id)
                         .await
                         .map_err(RoomSendQueueStorageError::StateStoreError)?;
 
-                    if !removed {
+                    if removed {
+                        // Observers know that it's cancelled, but not that the
+                        // queue is done with it.
+                        new_updates
+                            .push(RoomSendQueueUpdate::CancelledLocalEvent { transaction_id });
+                    } else {
                         warn!("missing local echo upon dependent redact");
                     }
                 }
@@ -2979,6 +3045,15 @@ pub enum LocalEchoContent {
         /// unrecoverable error (see [`SendQueueRoomError::is_recoverable`]).
         send_error: Option<QueueWedgeError>,
     },
+
+    /// An event that was cancelled while it was being sent, so there's nothing
+    /// to display anymore.
+    ///
+    /// It's in the queue until that knows whether the homeserver got the event,
+    /// and thus whether it has to be redacted. This ends with a
+    /// [`RoomSendQueueUpdate::SentEvent`], or else with another
+    /// [`RoomSendQueueUpdate::CancelledLocalEvent`].
+    Cancelled,
 }
 
 /// A local representation for a request that hasn't been sent yet to the user's
@@ -3003,6 +3078,10 @@ pub enum RoomSendQueueUpdate {
 
     /// A local event that hadn't been sent to the server yet has been cancelled
     /// before sending.
+    ///
+    /// If the event was just being sent, this comes again once that has ended,
+    /// unless there's a [`RoomSendQueueUpdate::SentEvent`] instead. See
+    /// [`LocalEchoContent::Cancelled`].
     CancelledLocalEvent {
         /// Transaction id used to identify this event.
         transaction_id: OwnedTransactionId,
@@ -3352,10 +3431,11 @@ impl SendHandle {
     /// Aborts the sending of the event, if it wasn't sent yet, with an optional
     /// reason.
     ///
-    /// If the event was being sent when the abort was requested and the send
-    /// succeeds, the event is redacted server-side; the given reason is applied
-    /// to that redaction. It is unused in every other case (the local echo is
-    /// simply dropped).
+    /// If the event was being sent when the abort was requested, that stops as
+    /// long as the server can't have received the whole event. If the event was
+    /// sent nonetheless, it gets redacted: the redaction is queued like any
+    /// other, with the given reason, which is unused in every other case (the
+    /// local echo is simply dropped).
     ///
     /// Returns true if the sending could be aborted, false if not (i.e. the
     /// event had already been sent).
@@ -3599,6 +3679,15 @@ impl SendHandle {
 fn is_own_event_request(request: &QueuedRequest) -> bool {
     request.as_event().is_some_and(|content| {
         TimelineEventType::from(content.raw().1) != TimelineEventType::Reaction
+    })
+}
+
+/// Whether the event with the given transaction id was cancelled, although the
+/// server may have received it, or may still do.
+fn is_cancelled(dependent: &[DependentQueuedRequest], transaction_id: &TransactionId) -> bool {
+    dependent.iter().any(|d| {
+        d.parent_transaction_id == transaction_id
+            && matches!(d.kind, DependentQueuedRequestKind::RedactEventWithReason { .. })
     })
 }
 

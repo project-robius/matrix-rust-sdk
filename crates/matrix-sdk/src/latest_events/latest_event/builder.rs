@@ -260,6 +260,8 @@ impl Builder {
                 // and remote events since a local redaction will target a
                 // previous remote event.
                 LocalEchoContent::Redaction { .. } => None,
+
+                LocalEchoContent::Cancelled => None,
             },
 
             // A local event has been cancelled before being sent.

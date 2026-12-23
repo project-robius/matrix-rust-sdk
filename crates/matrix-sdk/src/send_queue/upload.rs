@@ -946,8 +946,8 @@ impl QueueStorage {
                 && info.transaction_id == *thumbnail_txn
             {
                 // SAFETY: we knew it was Some(), two lines above.
-                let info = guard.being_sent.take().unwrap();
-                if info.cancel_upload() {
+                let mut info = guard.being_sent.take().unwrap();
+                if info.cancel() {
                     trace!("aborted ongoing thumbnail upload");
                 }
             }
@@ -989,8 +989,8 @@ impl QueueStorage {
                     && info.transaction_id == handles.upload_file_txn
                 {
                     // SAFETY: we knew it was Some(), two lines above.
-                    let info = guard.being_sent.take().unwrap();
-                    if info.cancel_upload() {
+                    let mut info = guard.being_sent.take().unwrap();
+                    if info.cancel() {
                         trace!("aborted ongoing file upload");
                     }
                 }

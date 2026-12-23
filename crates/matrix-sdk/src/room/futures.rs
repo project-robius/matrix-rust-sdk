@@ -164,6 +164,7 @@ pub struct SendRawMessageLikeEvent<'a> {
     tracing_span: Span,
     transaction_id: Option<OwnedTransactionId>,
     request_config: Option<RequestConfig>,
+    send_progress: Option<SharedObservable<TransmissionProgress>>,
     #[cfg(feature = "unstable-msc4354")]
     sticky_duration: Option<StickyDurationMs>,
 }
@@ -182,6 +183,7 @@ impl<'a> SendRawMessageLikeEvent<'a> {
             tracing_span: Span::current(),
             transaction_id: None,
             request_config: None,
+            send_progress: None,
             #[cfg(feature = "unstable-msc4354")]
             sticky_duration: None,
         }
@@ -226,6 +228,18 @@ impl<'a> SendRawMessageLikeEvent<'a> {
         self
     }
 
+    /// Add an observable to track how much of the event has been sent.
+    ///
+    /// This only covers the request with the event itself, not the ones that
+    /// share the room's encryption keys first.
+    pub(crate) fn with_send_progress_observable(
+        mut self,
+        send_progress: SharedObservable<TransmissionProgress>,
+    ) -> Self {
+        self.send_progress = Some(send_progress);
+        self
+    }
+
     /// Send the event as a delayed event ([MSC4140]) instead of sending it
     /// right away.
     ///
@@ -265,6 +279,7 @@ impl<'a> IntoFuture for SendRawMessageLikeEvent<'a> {
             tracing_span,
             transaction_id,
             request_config,
+            send_progress,
             #[cfg(feature = "unstable-msc4354")]
             sticky_duration,
         } = self;
@@ -282,7 +297,12 @@ impl<'a> IntoFuture for SendRawMessageLikeEvent<'a> {
             #[cfg(feature = "unstable-msc4354")]
             let request = assign!(request, { sticky_duration_ms: sticky_duration });
 
-            let response = room.client.send(request).with_request_config(request_config).await?;
+            let response = room
+                .client
+                .send(request)
+                .with_request_config(request_config)
+                .with_send_progress_observable_opt(send_progress)
+                .await?;
 
             Span::current().record("event_id", tracing::field::debug(&response.event_id));
             info!("Sent event in room");
@@ -332,6 +352,7 @@ impl<'a> IntoFuture for SendDelayedRawMessageLikeEvent<'a> {
                     tracing_span,
                     transaction_id,
                     request_config,
+                    send_progress: _,
                     #[cfg(feature = "unstable-msc4354")]
                     sticky_duration,
                 },

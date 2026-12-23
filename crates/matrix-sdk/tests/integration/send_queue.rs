@@ -1195,8 +1195,8 @@ async fn test_cancellation() {
     let (txn5, _) = assert_update!((global_watch, watch) => local echo { body = "msg5" });
     assert!(watch.is_empty());
 
-    // Let the background task start now.
-    yield_now().await;
+    // Let the first item reach the server.
+    sleep(Duration::from_millis(250)).await;
 
     // While the first item is being sent, the system records the intent to
     // abort it.
@@ -1222,6 +1222,8 @@ async fn test_cancellation() {
 
     // At this point, local echoes = txn1, txn4, txn5.
     assert_eq!(local_echoes.len(), 3);
+    assert_eq!(local_echoes[0].transaction_id, txn1);
+    assert_matches!(local_echoes[0].content, LocalEchoContent::Cancelled);
 
     let local_echo4 = local_echoes.remove(1);
     assert_eq!(local_echo4.transaction_id, txn4, "local echoes: {local_echoes:?}");
@@ -1861,7 +1863,7 @@ async fn test_abort_while_being_sent_and_fails() {
 
             ResponseTemplate::new(500)
         })
-        .expect(3) // reattempts, because of short_retry()
+        .expect(1) // no reattempts, because it's aborted
         .mount()
         .await;
 
@@ -1871,24 +1873,29 @@ async fn test_abort_while_being_sent_and_fails() {
     let (txn1, _) = assert_update!((global_watch, watch) => local echo { body = "yo" });
     assert!(watch.is_empty());
 
-    // Let the background task start now.
-    yield_now().await;
+    // Let the item reach the server.
+    sleep(Duration::from_millis(250)).await;
 
     // While the item is being sent, the system remembers the intent to redact
     // it later.
     assert!(handle.abort().await.unwrap());
     assert_update!((global_watch, watch) => cancelled { txn = txn1 });
 
+    // The queue isn't done with it yet.
+    let (local_echoes, _) = q.subscribe().await.unwrap();
+    assert_eq!(local_echoes.len(), 1);
+    assert_eq!(local_echoes[0].transaction_id, txn1);
+    assert_matches!(local_echoes[0].content, LocalEchoContent::Cancelled);
+
     // Let the server process the responses.
     drop(lock_guard);
 
-    // Now the server will process the messages in order.
-    assert_update!((global_watch, watch) => error { recoverable = true, txn = txn1 });
+    // Observers don't hear about the error, but that the queue is done with it.
+    assert_update!((global_watch, watch) => cancelled { txn = txn1 });
 
     assert!(watch.is_empty());
+    assert!(q.is_enabled());
 
-    // Looking back at the local echoes will indicate a local echo for
-    // `it's never too late`.
     let (local_echoes, _) = q.subscribe().await.unwrap();
     assert!(local_echoes.is_empty());
 }
@@ -2527,6 +2534,9 @@ async fn test_reactions() {
     assert_update!((global_watch, watch) => sent { txn = txn1, event_id = event_id!("$0") });
     let lock_guard = lock.lock().await;
     assert!(watch.is_empty());
+
+    // Let the second emoji reach the server.
+    sleep(Duration::from_millis(250)).await;
 
     // Abort sending of the second emoji. It was being sent, so it's first
     // cancelled _then_ sent and redacted.

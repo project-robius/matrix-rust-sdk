@@ -299,6 +299,10 @@ async fn handle_thread_subscriber_send_queue_update(
                     // Nothing to do, redactions don't count as a thread
                     // subscription.
                 }
+
+                LocalEchoContent::Cancelled => {
+                    // Nothing to do, this event is gone.
+                }
             }
             return true;
         }

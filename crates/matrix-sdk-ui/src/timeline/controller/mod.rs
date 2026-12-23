@@ -1442,6 +1442,10 @@ impl<P: RoomDataProvider> TimelineController<P> {
                     .await;
                 }
             }
+
+            // The user doesn't want to see this event anymore. If it was sent
+            // nonetheless, there will be a local echo of its redaction.
+            LocalEchoContent::Cancelled => {}
         }
     }
 
@@ -1522,7 +1526,9 @@ impl<P: RoomDataProvider> TimelineController<P> {
 
             RoomSendQueueUpdate::CancelledLocalEvent { transaction_id } => {
                 if !self.discard_local_echo(&transaction_id).await {
-                    warn!("couldn't find the local echo to discard");
+                    // It was already discarded if it was cancelled while it was
+                    // being sent.
+                    debug!("couldn't find the local echo to discard");
                 }
             }
 
