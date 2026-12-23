@@ -915,10 +915,16 @@ impl Timeline {
     /// `sender_profile` set to [`TimelineDetails::Error`].
     #[instrument(skip_all)]
     pub async fn fetch_members(&self) {
+        let were_members_synced = self.room().are_members_synced();
+
         self.controller.set_sender_profiles_pending().await;
         match self.room().sync_members().await {
-            Ok(_) => {
+            Ok(_) if were_members_synced => {
                 self.controller.update_missing_sender_profiles().await;
+            }
+            Ok(_) => {
+                // Only now we know which of the display names are ambiguous.
+                self.controller.force_update_sender_profiles(None).await;
             }
             Err(e) => {
                 self.controller.set_sender_profiles_error(Arc::new(e)).await;

@@ -472,7 +472,9 @@ pub(in crate::timeline) async fn room_event_cache_updates_task(
                             room_event_cache.room_id()
                         );
                     }
-                    timeline_controller.force_update_sender_profiles(&user_ids_to_update).await;
+                    timeline_controller
+                        .force_update_sender_profiles(Some(&user_ids_to_update))
+                        .await;
                 }
             }
         }
@@ -493,7 +495,7 @@ pub(in crate::timeline) async fn global_profile_updates_task(
             Ok(user_ids) => {
                 let sender_ids: BTreeSet<&UserId> =
                     user_ids.iter().map(|user_id| user_id.as_ref()).collect();
-                timeline_controller.force_update_sender_profiles(&sender_ids).await;
+                timeline_controller.force_update_sender_profiles(Some(&sender_ids)).await;
             }
 
             Err(RecvError::Lagged(num_missed)) => {

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fmt,
     ops::Deref,
     sync::{Arc, OnceLock},
@@ -1299,22 +1299,34 @@ impl<P: RoomDataProvider> TimelineController<P> {
         trace!("Done updating missing sender profiles");
     }
 
-    /// Update the profiles of the given senders, even if they are ready.
-    pub(super) async fn force_update_sender_profiles(&self, sender_ids: &BTreeSet<&UserId>) {
+    /// Update the profiles of the given senders, or of all senders if `None`,
+    /// even if they are ready.
+    pub(super) async fn force_update_sender_profiles(
+        &self,
+        sender_ids: Option<&BTreeSet<&UserId>>,
+    ) {
         trace!("Forcing update of sender profiles: {sender_ids:?}");
+
+        let mut profiles = HashMap::new();
 
         let mut state = self.state.write().await;
         let mut entries = state.items.entries();
         while let Some(mut entry) = entries.next() {
             let Some(event_item) = entry.as_event() else { continue };
-            if !sender_ids.contains(event_item.sender()) {
+            let sender = event_item.sender();
+            if sender_ids.is_some_and(|sender_ids| !sender_ids.contains(sender)) {
                 continue;
             }
 
             let event_id = event_item.event_id().map(debug);
             let transaction_id = event_item.transaction_id().map(debug);
 
-            match self.room_data_provider.profile_from_user_id(event_item.sender()).await {
+            if !profiles.contains_key(sender) {
+                let profile = self.room_data_provider.profile_from_user_id(sender).await;
+                profiles.insert(sender.to_owned(), profile);
+            }
+
+            match profiles[sender].clone() {
                 Some(profile) => {
                     if matches!(event_item.sender_profile(), TimelineDetails::Ready(old_profile) if *old_profile == profile)
                     {
