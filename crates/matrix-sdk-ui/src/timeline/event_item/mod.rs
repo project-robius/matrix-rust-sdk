@@ -92,6 +92,8 @@ pub struct EventTimelineItem {
     pub(super) unredacted_item: Option<UnredactedEventTimelineItem>,
     /// Send state of our own pending redaction of this event, if any.
     pub(super) redaction_send_state: Option<EventSendState>,
+    /// The user who redacted this event, if any. Known as early as the reason.
+    pub(super) redacted_by: Option<OwnedUserId>,
     /// The reason given with the redaction of this event, if any. Taken from
     /// the redaction event, so it is known for our own redaction as soon as it
     /// is queued, before the server's `redacted_because` arrives.
@@ -194,6 +196,7 @@ impl EventTimelineItem {
             content,
             unredacted_item: None,
             redaction_send_state: None,
+            redacted_by: None,
             redaction_reason: None,
             edit_send_state: None,
             reactions: Default::default(),
@@ -264,6 +267,13 @@ impl EventTimelineItem {
     /// when the event isn't redacted or the redaction came from the server.
     pub fn redaction_send_state(&self) -> Option<&EventSendState> {
         self.redaction_send_state.as_ref()
+    }
+
+    /// The user who redacted this event, from the same sources as
+    /// [`Self::redaction_reason`]. `None` when the event isn't redacted, or when
+    /// the server didn't say who did it.
+    pub fn redacted_by(&self) -> Option<&UserId> {
+        self.redacted_by.as_deref()
     }
 
     /// The reason given with the redaction of this event, if any: from the
@@ -630,6 +640,7 @@ impl EventTimelineItem {
             content,
             unredacted_item,
             redaction_send_state: None,
+            redacted_by: None,
             redaction_reason: None,
             edit_send_state: None,
             reactions: Default::default(),
@@ -663,6 +674,7 @@ impl EventTimelineItem {
             content: unredacted_item.content.clone(),
             unredacted_item: None,
             redaction_send_state: None,
+            redacted_by: None,
             redaction_reason: None,
             edit_send_state: unredacted_item.edit_send_state.clone(),
             reactions: unredacted_item.reactions.clone(),

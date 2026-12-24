@@ -925,7 +925,10 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
         }
 
         let target = TimelineEventItemId::EventId(redacted.clone());
-        let aggregation = self.new_aggregation(AggregationKind::Redaction { reason });
+        let aggregation = self.new_aggregation(AggregationKind::Redaction {
+            sender: self.ctx.sender.clone(),
+            reason,
+        });
         self.meta.aggregations.add(target.clone(), aggregation.clone());
 
         find_item_and_apply_aggregation(
@@ -967,11 +970,8 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
         redacted: &EventId,
     ) -> Option<(OwnedUserId, TimelineDetails<Profile>, MilliSecondsSinceUnixEpoch)> {
         let item_of = |event_id: &EventId| {
-            self.items
-                .get_remote_event_by_event_id(event_id)
-                .and_then(|meta| meta.timeline_item_index)
-                .and_then(|index| self.items.get(index))
-                .and_then(|item| item.as_event())
+            let item_id = TimelineEventItemId::EventId(event_id.to_owned());
+            self.items.find_event(&item_id).map(|(_, item)| item.inner)
         };
 
         if let Some(item) = item_of(redacted) {
@@ -1115,11 +1115,14 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
         );
 
         // An event the server already redacted carries the redaction in its
-        // `unsigned.redacted_because`; keep its reason like a pending one's.
+        // `unsigned.redacted_because`; keep its sender and reason like a pending
+        // one's.
         if item.content().is_redacted()
             && let Flow::Remote { raw_event, .. } = &self.ctx.flow
+            && let Some(redaction) = redacted_because(raw_event)
         {
-            item.redaction_reason = redaction_reason(raw_event);
+            item.redacted_by = redaction.sender;
+            item.redaction_reason = redaction.content.and_then(|content| content.reason);
         }
 
         // Apply any pending or stashed aggregations.
@@ -1485,26 +1488,23 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
         target_event_id: &EventId,
         new_embedded_event: EmbeddedEvent,
     ) {
-        let Some(replies) = meta.replies.get(target_event_id) else {
-            trace!("item has no replies");
-            return;
-        };
+        let mut replies = meta.replies.get(target_event_id).cloned().unwrap_or_default();
+        // Those are only the replies in the timeline.
+        replies.extend(items.dropped_items().iter().filter_map(|item| {
+            let item = item.as_event()?;
+            let in_reply_to = item.content.as_msglike()?.in_reply_to.as_ref()?;
+            item.event_id()
+                .filter(|_| in_reply_to.event_id == target_event_id)
+                .map(ToOwned::to_owned)
+        }));
 
         for reply_id in replies {
-            let Some(timeline_item_index) = items
-                .get_remote_event_by_event_id(reply_id)
-                .and_then(|meta| meta.timeline_item_index)
-            else {
-                warn!(%reply_id, "event not known as an item in the timeline");
+            let reply_id = TimelineEventItemId::EventId(reply_id);
+            let Some((position, event_item)) = items.find_event(&reply_id) else {
+                warn!(?reply_id, "event not known as an item in the timeline");
                 continue;
             };
 
-            let Some(item) = items.get(timeline_item_index) else {
-                warn!(%reply_id, timeline_item_index, "mapping from event id to timeline item likely incorrect");
-                continue;
-            };
-
-            let Some(event_item) = item.as_event() else { continue };
             let Some(msglike) = event_item.content.as_msglike() else { continue };
             let Some(message) = msglike.as_message() else { continue };
             let Some(in_reply_to) = msglike.in_reply_to.as_ref() else { continue };
@@ -1518,8 +1518,11 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
             let new_reply_content = TimelineItemContent::MsgLike(
                 msglike.with_in_reply_to(in_reply_to).with_kind(MsgLikeKind::Message(message)),
             );
-            let new_reply_item = item.with_kind(event_item.with_content(new_reply_content));
-            items.replace(timeline_item_index, new_reply_item);
+            let new_reply_item = TimelineItem::new(
+                event_item.with_content(new_reply_content),
+                event_item.internal_id.clone(),
+            );
+            items.replace_event(position, new_reply_item);
         }
     }
 }
@@ -1546,22 +1549,27 @@ fn transfer_details(new_item: &mut EventTimelineItem, old_item: &EventTimelineIt
     }
 }
 
-/// The reason found in a redacted event's `unsigned.redacted_because`, if any.
-fn redaction_reason(raw_event: &Raw<AnySyncTimelineEvent>) -> Option<String> {
+/// The parts of a redaction that we need from a redacted event.
+#[derive(serde::Deserialize)]
+struct RedactedBecause {
+    sender: Option<OwnedUserId>,
+    content: Option<RedactionContent>,
+}
+
+#[derive(serde::Deserialize)]
+struct RedactionContent {
+    reason: Option<String>,
+}
+
+/// The redaction found in a redacted event's `unsigned.redacted_because`, if
+/// any.
+fn redacted_because(raw_event: &Raw<AnySyncTimelineEvent>) -> Option<RedactedBecause> {
     #[derive(serde::Deserialize)]
     struct Unsigned {
         redacted_because: Option<RedactedBecause>,
     }
-    #[derive(serde::Deserialize)]
-    struct RedactedBecause {
-        content: Option<Content>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Content {
-        reason: Option<String>,
-    }
 
-    raw_event.get_field::<Unsigned>("unsigned").ok().flatten()?.redacted_because?.content?.reason
+    raw_event.get_field::<Unsigned>("unsigned").ok().flatten()?.redacted_because
 }
 
 /// Extract the shortcode of a custom emoji reaction from its raw event, if it

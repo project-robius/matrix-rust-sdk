@@ -234,7 +234,7 @@ impl<P: RoomDataProvider> TimelineState<P> {
 
         let aggregation = Aggregation::new_local(
             TimelineEventItemId::TransactionId(txn_id),
-            AggregationKind::Redaction { reason },
+            AggregationKind::Redaction { sender: txn.meta.own_user_id.clone(), reason },
             send_handle,
         );
 

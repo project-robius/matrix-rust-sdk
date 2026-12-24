@@ -1069,7 +1069,7 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
             self.items.clear();
         }
 
-        self.meta.clear();
+        self.meta.clear(self.items.dropped_items());
 
         debug!(remaining_items = self.items.len(), "Timeline cleared");
     }
