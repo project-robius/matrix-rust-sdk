@@ -304,10 +304,7 @@ pub(in super::super) async fn leave_out_ignored_users(
     let prev_read_receipts = room.read_receipts();
     let mut read_receipts = prev_read_receipts.clone();
 
-    let is_ignored = |event: &TimelineEvent| {
-        event.sender().is_some_and(|sender| newly_ignored_users.contains(&sender))
-            && !is_state_event(event)
-    };
+    let is_ignored = |event: &TimelineEvent| is_from_ignored_user(event, newly_ignored_users);
     let is_stored_and_ignored = async |event_id: &EventId| -> crate::Result<bool> {
         Ok(store.find_event(room_id, event_id).await?.is_some_and(|event| is_ignored(&event)))
     };
@@ -1464,10 +1461,14 @@ async fn is_in_thread(
     Ok(edited_event.is_some_and(|event| extract_thread_root(event.raw()).is_some()))
 }
 
-/// Is it a state event? Unlike other events, the homeserver also returns those
-/// of ignored users.
-fn is_state_event(event: &TimelineEvent) -> bool {
-    matches!(event.raw().get_field::<IgnoredAny>("state_key"), Ok(Some(_)))
+/// Is the event from one of these ignored users, so that the homeserver doesn't
+/// return it? It still returns their state events.
+pub(in super::super) fn is_from_ignored_user(
+    event: &TimelineEvent,
+    ignored_users: &HashSet<OwnedUserId>,
+) -> bool {
+    event.sender().is_some_and(|sender| ignored_users.contains(&sender))
+        && !matches!(event.raw().get_field::<IgnoredAny>("state_key"), Ok(Some(_)))
 }
 
 /// Does the event mention the user, going by its push actions?

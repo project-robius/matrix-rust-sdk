@@ -97,8 +97,10 @@ pub use self::{
 };
 use self::{
     caches::{
-        Caches, read_receipts::recount_without_ignored_users,
-        room::RoomEventCacheLinkedChunkUpdate, subscriber::AutoShrinkMessage,
+        Caches,
+        read_receipts::{is_from_ignored_user, recount_without_ignored_users},
+        room::RoomEventCacheLinkedChunkUpdate,
+        subscriber::AutoShrinkMessage,
     },
     states::StateLock,
 };
@@ -808,7 +810,9 @@ impl EventCacheInner {
 
     /// Handles a single set of room updates at once.
     #[instrument(skip(self, updates))]
-    async fn handle_room_updates(&self, updates: RoomUpdates) -> Result<()> {
+    async fn handle_room_updates(&self, mut updates: RoomUpdates) -> Result<()> {
+        self.drop_events_of_ignored_users(&mut updates)?;
+
         // NOTE: We tried to make this concurrent at some point, but it turned
         // out to be a performance regression, even for large sync updates.
         // Lacking time to investigate, this code remains sequential for now.
@@ -838,6 +842,29 @@ impl EventCacheInner {
         //
         // We don't handle `updates.invite` because they contain stripped-state
         // events, which is not handled by the Event Cache for the moment.
+
+        Ok(())
+    }
+
+    /// Drop the events of ignored users that the homeserver would leave out now.
+    ///
+    /// It may have put together this sync response right before the user ignored
+    /// them. If [`Self::clear_all_rooms`] runs before the response is handled,
+    /// those events would be added again.
+    fn drop_events_of_ignored_users(&self, updates: &mut RoomUpdates) -> Result<()> {
+        let ignored_users = self.client()?.subscribe_to_ignore_user_list_changes().get();
+
+        if ignored_users.is_empty() {
+            return Ok(());
+        }
+
+        let ignored_users = ignored_users.into_iter().collect::<HashSet<_>>();
+        let left_timelines = updates.left.values_mut().map(|update| &mut update.timeline);
+        let joined_timelines = updates.joined.values_mut().map(|update| &mut update.timeline);
+
+        for timeline in left_timelines.chain(joined_timelines) {
+            timeline.events.retain(|event| !is_from_ignored_user(event, &ignored_users));
+        }
 
         Ok(())
     }
