@@ -318,10 +318,23 @@ impl RoomEventCache {
     /// See [`StateLockWriteGuard::set_checked_receipt`].
     pub(super) async fn set_checked_receipt(
         &self,
-        event_id: OwnedEventId,
+        event_id: &EventId,
         is_available: bool,
+        reset_count: usize,
     ) -> Result<()> {
-        self.inner.state.write().await?.set_checked_receipt(event_id, is_available).await
+        self.inner
+            .state
+            .write()
+            .await?
+            .set_checked_receipt(event_id, is_available, reset_count)
+            .await
+    }
+
+    /// See [`EventLinkedChunk::reset_count`].
+    ///
+    /// [`EventLinkedChunk::reset_count`]: super::event_linked_chunk::EventLinkedChunk::reset_count
+    pub(super) async fn reset_count(&self) -> Result<usize> {
+        Ok(self.inner.state.read().await?.room_linked_chunk().reset_count())
     }
 
     /// Stop counting the mentions in the given events as unread, including the

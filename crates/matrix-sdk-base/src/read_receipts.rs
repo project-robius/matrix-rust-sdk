@@ -146,6 +146,13 @@ pub struct ReadReceipts {
     /// not the event ids of the receipt events themselves.
     #[serde(default = "new_nonempty_ring_buffer")]
     pub pending: RingBuffer<OwnedEventId>,
+
+    /// The newest receipt, while it's [`Self::pending`] and may be ahead of
+    /// [`Self::latest_active`].
+    ///
+    /// If the homeserver doesn't return its event, we can still go by its time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_pending: Option<LatestReadReceipt>,
 }
 
 impl Default for ReadReceipts {
@@ -161,6 +168,7 @@ impl Default for ReadReceipts {
             seen_mentions: new_seen_mentions_ring_buffer(),
             latest_active: Default::default(),
             pending: new_nonempty_ring_buffer(),
+            latest_pending: Default::default(),
         }
     }
 }
@@ -183,18 +191,52 @@ impl ReadReceipts {
         }
     }
 
+    /// Is the event in [`Self::pending`]?
+    pub fn is_pending(&self, event_id: &EventId) -> bool {
+        self.pending.iter().any(|pending| pending == event_id)
+    }
+
     /// Add an event to [`Self::pending`], unless it's in there already.
     pub fn add_pending(&mut self, event_id: OwnedEventId) {
-        if !self.pending.iter().any(|pending| *pending == event_id) {
+        if !self.is_pending(&event_id) {
             self.pending.push(event_id);
+        }
+    }
+
+    /// Use a receipt that the user sent at the given time as
+    /// [`Self::latest_pending`] if it's the newest one.
+    pub fn update_latest_pending(
+        &mut self,
+        event_id: &EventId,
+        time: Option<MilliSecondsSinceUnixEpoch>,
+    ) {
+        let is_newest = [&self.latest_active, &self.latest_pending]
+            .into_iter()
+            .flatten()
+            .all(|receipt| receipt.event_id != event_id && receipt.time < time);
+
+        if is_newest {
+            self.latest_pending =
+                Some(LatestReadReceipt { event_id: event_id.to_owned(), sender: None, time });
+        }
+    }
+
+    /// Remove [`Self::latest_pending`] if it isn't pending anymore, or if
+    /// [`Self::latest_active`] is ahead of it.
+    pub fn forget_outdated_latest_pending(&mut self) {
+        if let Some(receipt) = &self.latest_pending
+            && (!self.is_pending(&receipt.event_id)
+                || self.latest_active.as_ref().is_some_and(|active| active.time >= receipt.time))
+        {
+            self.latest_pending = None;
         }
     }
 
     /// Get the event to go by instead of the given one while that's in
     /// [`Self::pending`], i.e. the one that [`Self::latest_active`] is on.
     pub fn stand_in_for_pending(&self, event_id: &EventId) -> Option<&EventId> {
-        self.pending.iter().find(|pending| *pending == event_id)?;
-        self.latest_active.as_ref().map(|receipt| &*receipt.event_id)
+        let latest_active = self.latest_active.as_ref()?;
+        self.is_pending(event_id).then_some(&*latest_active.event_id)
     }
 }
 

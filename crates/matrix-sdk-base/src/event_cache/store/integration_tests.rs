@@ -1683,6 +1683,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
             seen_mentions,
             latest_active,
             pending,
+            latest_pending,
         } = read_receipts;
         assert_eq!(num_unread, 0);
         assert_eq!(num_notifications, 0);
@@ -1694,6 +1695,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         assert!(seen_mentions.is_empty());
         assert!(latest_active.is_none());
         assert!(pending.is_empty());
+        assert!(latest_pending.is_none());
 
         // Load for the third time.
         //
@@ -1713,6 +1715,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
             seen_mentions,
             latest_active,
             pending,
+            latest_pending,
         } = read_receipts;
         assert_eq!(*num_unread, 0);
         assert_eq!(*num_notifications, 0);
@@ -1724,6 +1727,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         assert!(seen_mentions.is_empty());
         assert!(latest_active.is_none());
         assert!(pending.is_empty());
+        assert!(latest_pending.is_none());
 
         // Update the `ThreadInfo`.
         thread_info.read_receipts.num_unread = 1;
@@ -1746,6 +1750,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
             seen_mentions,
             latest_active,
             pending,
+            latest_pending,
         } = read_receipts;
         assert_eq!(num_unread, 1);
         assert_eq!(num_notifications, 2);
@@ -1757,6 +1762,7 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
         assert!(seen_mentions.is_empty());
         assert!(latest_active.is_none());
         assert!(pending.is_empty());
+        assert!(latest_pending.is_none());
     }
 
     async fn test_clear_all_events(&self) {

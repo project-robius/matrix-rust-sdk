@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::{
+    collections::HashMap,
     iter::empty,
     sync::{
         Arc,
@@ -123,9 +124,9 @@ pub struct RoomEventCacheState {
     /// their latest update. See [`paginate_for_read_receipt`].
     needs_older_events: Arc<AtomicBool>,
 
-    /// The event that the latest active receipt is on, and whether the
-    /// homeserver returned it, if we had to ask for it.
-    checked_receipt: Option<(OwnedEventId, bool)>,
+    /// The events of the latest receipts that we had to ask the homeserver for,
+    /// and whether it returned them.
+    checked_receipts: HashMap<OwnedEventId, bool>,
 }
 
 impl RoomEventCacheState {
@@ -231,7 +232,7 @@ impl RoomEventCacheState {
             subscribers_handle: Default::default(),
             back_pagination_queue,
             needs_older_events,
-            checked_receipt: None,
+            checked_receipts: HashMap::new(),
         })
     }
 
@@ -266,9 +267,7 @@ impl RoomEventCacheState {
     /// It doesn't return the events of ignored users. If the user read one of
     /// those last, then all the events would count as unread without it.
     pub fn is_receipt_available(&self, receipt: &LatestReadReceipt) -> Option<bool> {
-        if let Some((event_id, is_available)) = &self.checked_receipt
-            && *event_id == receipt.event_id
-        {
+        if let Some(is_available) = self.checked_receipts.get(&receipt.event_id) {
             return Some(*is_available);
         }
 
@@ -463,8 +462,8 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             ReloadPreprocessing::None => {}
         }
 
-        // This may be different now, e.g. if the user ignored someone.
-        self.state.checked_receipt = None;
+        // These may be different now, e.g. if the user ignored someone.
+        self.state.checked_receipts.clear();
 
         self.shrink_to_last_reloaded_chunk().await?;
 
@@ -884,10 +883,11 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             }
         }
 
-        // The read marker goes by the latest active receipt if that replaced its own
-        // event.
+        // The read marker goes by the latest active receipt if its own event is
+        // pending.
         let has_read_marker_moved = !read_receipts.pending.is_empty()
-            && prev_read_receipts.latest_active != read_receipts.latest_active;
+            && (prev_read_receipts.latest_active != read_receipts.latest_active
+                || prev_read_receipts.pending != read_receipts.pending);
 
         if prev_read_receipts != read_receipts {
             // The read receipt has changed! Do a little dance to update the
@@ -914,14 +914,22 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         Ok(())
     }
 
-    /// Set whether the homeserver returned the event that the latest active
-    /// receipt is on, and update the unread counts accordingly.
+    /// Set whether the homeserver returned the event that one of the latest
+    /// receipts is on, and update the unread counts accordingly.
+    ///
+    /// This has no effect if the timeline was cleared since the event was
+    /// requested, i.e. if `reset_count` changed.
     pub async fn set_checked_receipt(
         &mut self,
-        event_id: OwnedEventId,
+        event_id: &EventId,
         is_available: bool,
+        reset_count: usize,
     ) -> Result<(), EventCacheError> {
-        self.state.checked_receipt = Some((event_id, is_available));
+        if self.room_linked_chunk().reset_count() != reset_count {
+            return Ok(());
+        }
+
+        self.state.checked_receipts.insert(event_id.to_owned(), is_available);
         self.update_read_receipts(None, &[]).await
     }
 

@@ -101,7 +101,8 @@
 //! active receipt is on one of those, it moves to the closest event before it:
 //! either while that event is still in the store (see
 //! [`leave_out_ignored_users`]), or once the older events are loaded, by the
-//! time when it was sent (see [`find_receipt_before`]).
+//! time when it was sent (see [`find_receipt_before`]). A newer receipt whose
+//! event we never got is treated the same way, by the time of the receipt.
 //!
 //! [`RoomInfo`]: crate::RoomInfo
 //! [`RoomEventCache`]: super::room::RoomEventCache
@@ -194,7 +195,7 @@ pub(super) fn paginate_for_read_receipt(
                 // Before we go back, make sure that there's an event to find. The timeline
                 // may have been cleared since the last time.
                 if needs_older_events.load(Ordering::Relaxed) {
-                    check_latest_active_receipt(weak_room).await;
+                    check_latest_receipts(weak_room).await;
                 }
 
                 needs_older_events.load(Ordering::Relaxed)
@@ -221,15 +222,15 @@ pub(super) fn paginate_for_read_receipt(
     }
 }
 
-/// Ask the homeserver for the event that the room's latest active receipt is on,
-/// if we don't know whether it returns that.
+/// Ask the homeserver for the events that the room's latest receipts are on, if
+/// we don't know whether it returns those.
 ///
 /// See [`RoomEventCacheState::is_receipt_available`].
 ///
 /// [`RoomEventCacheState::is_receipt_available`]: super::room::RoomEventCacheState::is_receipt_available
-async fn check_latest_active_receipt(weak_room: WeakRoom) {
+async fn check_latest_receipts(weak_room: WeakRoom) {
     let Some(room) = weak_room.get() else { return };
-    let Some(receipt) = room.read_receipts().latest_active else { return };
+    let ReadReceipts { latest_active, latest_pending, .. } = room.read_receipts();
 
     let client = room.client();
     let Some(event_cache) = client.event_cache() else { return };
@@ -237,28 +238,38 @@ async fn check_latest_active_receipt(weak_room: WeakRoom) {
         return;
     };
 
-    if room_event_cache.is_receipt_available(&receipt).await.is_some() {
-        return;
-    }
+    for receipt in [latest_active, latest_pending].into_iter().flatten() {
+        let event_id = &receipt.event_id;
 
-    let event_id = receipt.event_id;
-    let is_available = match room.load_or_fetch_event(&event_id, None).await {
-        Ok(_) => true,
-        Err(err) => {
-            if !matches!(
-                err.client_api_error_kind(),
-                Some(ErrorKind::NotFound | ErrorKind::Forbidden)
-            ) {
-                // The next back-pagination tries this again.
-                debug!(room_id = %room.room_id(), "Failed to fetch a receipt's event: {err}");
+        // Ask again if the timeline was cleared in the meantime, e.g. because the user
+        // ignores someone now, since the answer may be outdated then.
+        while let Ok(reset_count) = room_event_cache.reset_count().await
+            && room_event_cache.is_receipt_available(&receipt).await.is_none()
+        {
+            let is_available = match room.load_or_fetch_event(event_id, None).await {
+                Ok(_) => true,
+                Err(err)
+                    if matches!(
+                        err.client_api_error_kind(),
+                        Some(ErrorKind::NotFound | ErrorKind::Forbidden)
+                    ) =>
+                {
+                    false
+                }
+                Err(err) => {
+                    // The next back-pagination tries this again.
+                    debug!(room_id = %room.room_id(), "Failed to fetch a receipt's event: {err}");
+                    return;
+                }
+            };
+
+            if let Err(err) =
+                room_event_cache.set_checked_receipt(event_id, is_available, reset_count).await
+            {
+                warn!(room_id = %room.room_id(), "Failed to update the read receipts: {err}");
                 return;
             }
-            false
         }
-    };
-
-    if let Err(err) = room_event_cache.set_checked_receipt(event_id, is_available).await {
-        warn!(room_id = %room.room_id(), "Failed to update the read receipts: {err}");
     }
 }
 
@@ -383,6 +394,9 @@ pub(in super::super) async fn leave_out_ignored_users(
 
         is_missing_events = is_unread;
     }
+
+    // A newer receipt may be on an ignored event that we never got.
+    is_missing_events |= read_receipts.latest_pending.is_some();
 
     for mention in take(&mut read_receipts.thread_mentions) {
         let is_mention_ignored = match &mention.sender {
@@ -858,6 +872,24 @@ impl<'cache> EventFilter for ThreadReadReceiptEventFilter<'cache> {
 /// likely to be ahead in the timeline, so we look for them first).
 const ALL_RECEIPT_TYPES: [ReceiptType; 2] = [ReceiptType::ReadPrivate, ReceiptType::Read];
 
+/// Get the user's own receipts from a receipt event.
+fn own_receipts<'a, T>(
+    receipt_event: &'a ReceiptEventContent,
+    user_id: &'a UserId,
+    event_filter: &'a T,
+) -> impl Iterator<Item = (&'a OwnedEventId, &'a Receipt)>
+where
+    T: EventFilter,
+{
+    receipt_event.0.iter().flat_map(move |(event_id, receipts)| {
+        ALL_RECEIPT_TYPES
+            .into_iter()
+            .filter_map(move |ty| receipts.get(&ty)?.get(user_id))
+            .filter(|receipt| event_filter.receipt_thread_matches(&receipt.thread))
+            .map(move |receipt| (event_id, receipt))
+    })
+}
+
 /// Return a new better (i.e. more recent) receipt based on a search of the
 /// linked chunk.
 ///
@@ -886,17 +918,9 @@ where
     // If we had a new receipt event, add the receipts it contains to the
     // pending receipts list. We'll try to chase them later.
     if let Some(receipt_event) = new_receipt_event {
-        for (event_id, receipts) in &receipt_event.0 {
-            for ty in ALL_RECEIPT_TYPES {
-                if let Some(receipts) = receipts.get(&ty)
-                    && let Some(receipt) = receipts.get(user_id)
-                    && event_filter.receipt_thread_matches(&receipt.thread)
-                {
-                    // Add it to the pending receipts list.
-                    trace!(%event_id, "found new receipt (added to pending)");
-                    pending_receipts.push(event_id.clone());
-                }
-            }
+        for (event_id, _receipt) in own_receipts(receipt_event, user_id, event_filter) {
+            trace!(%event_id, "found new receipt (added to pending)");
+            pending_receipts.push(event_id.clone());
         }
     }
 
@@ -1029,7 +1053,10 @@ async fn try_find_stored_receipts<T>(
                 // `latest_active`. Extra read receipts can go to the pending
                 // receipts list, as they're lower priority, by the
                 // implementation notes above.
-                Some(_) => read_receipts.add_pending(event_id),
+                Some(_) => {
+                    read_receipts.update_latest_pending(&event_id, receipt.ts);
+                    read_receipts.add_pending(event_id);
+                }
             }
         }
     }
@@ -1066,6 +1093,13 @@ where
         try_find_stored_receipts(user_id, event_filter, read_receipts).await;
     }
 
+    for (event_id, receipt) in receipt_event
+        .into_iter()
+        .flat_map(|receipt_event| own_receipts(receipt_event, user_id, event_filter))
+    {
+        read_receipts.update_latest_pending(event_id, receipt.ts);
+    }
+
     // If its event isn't loaded, that's usually older than the loaded ones. But if
     // the homeserver doesn't return it, we can only go by the time.
     let mut min_time = None;
@@ -1083,6 +1117,18 @@ where
         } else if is_available != Some(true) {
             min_time = Some(time);
         }
+    }
+
+    // The same goes for a newer receipt whose event we never got.
+    if let Some(latest_pending) = &read_receipts.latest_pending
+        && let Some(time) = latest_pending.time
+        && linked_chunk.find_event(&latest_pending.event_id).is_none()
+        && is_receipt_available(latest_pending) == Some(false)
+        && let Some(receipt) = find_receipt_before(linked_chunk, event_filter, time)
+    {
+        // This is selected below, unless there's an even better one.
+        read_receipts.add_pending(receipt.event_id);
+        read_receipts.latest_pending = None;
     }
 
     let better_receipt = select_best_receipt(
@@ -1109,7 +1155,7 @@ where
         is_better
     });
 
-    if let Some(event_id) = better_receipt {
+    if let Some(event_id) = &better_receipt {
         // We've found the id of an event to which the receipt attaches. The
         // associated event may either come from the new batch of events
         // associated to this sync, or it may live in the past timeline events
@@ -1118,8 +1164,21 @@ where
         // First, save the event id as the latest one that has a read receipt.
         trace!(%event_id, "Saving a new active read receipt");
         read_receipts.latest_active =
-            linked_chunk.find_event(&event_id).and_then(|(_pos, event)| receipt_on(&event));
+            linked_chunk.find_event(event_id).and_then(|(_pos, event)| receipt_on(&event));
+        read_receipts.forget_outdated_latest_pending();
+    }
 
+    // Until we know whether the homeserver returns the event of a pending receipt,
+    // we go by its time as well, but don't save the result as the latest active one.
+    let unchecked_receipt = read_receipts.latest_pending.as_ref().filter(|receipt| {
+        linked_chunk.find_event(&receipt.event_id).is_none()
+            && is_receipt_available(receipt).is_none()
+    });
+    let is_unchecked = unchecked_receipt.is_some();
+    let provisional_receipt = unchecked_receipt
+        .and_then(|receipt| find_receipt_before(linked_chunk, event_filter, receipt.time?));
+
+    if let Some(event_id) = provisional_receipt.map(|receipt| receipt.event_id).or(better_receipt) {
         // The event for the receipt is in the linked chunk, so we'll find it
         // and can count safely from here. Iterate backwards, so that only the
         // events after the receipt are visited, instead of the whole linked
@@ -1135,7 +1194,7 @@ where
         debug!(?read_receipts, "after finding a better receipt");
 
         // If there's a gap after the receipt, the counts miss the events in it.
-        return has_gap_after(linked_chunk, &event_id);
+        return is_unchecked || has_gap_after(linked_chunk, &event_id);
     }
 
     // If we haven't returned at this point, it means we don't have any new
