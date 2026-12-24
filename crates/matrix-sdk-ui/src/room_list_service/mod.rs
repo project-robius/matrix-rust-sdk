@@ -303,8 +303,11 @@ impl RoomListService {
     /// using the [`SyncService`](crate::sync_service::SyncService) instead.
     #[doc(hidden)]
     pub fn sync(&self) -> impl Stream<Item = Result<(), Error>> + '_ {
+        // Already create this one now, so that `stop_sync()` also works before the
+        // returned stream is polled.
+        let sync = self.sliding_sync.sync();
+
         stream! {
-            let sync = self.sliding_sync.sync();
             let mut sync = pin!(sync);
 
             // This is a state machine implementation. Things happen in this

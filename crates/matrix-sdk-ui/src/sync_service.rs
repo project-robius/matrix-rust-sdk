@@ -29,7 +29,7 @@ use std::{pin::pin, sync::Arc, time::Duration};
 use eyeball::{SharedObservable, Subscriber};
 use futures_util::{
     StreamExt as _,
-    future::{Either, select},
+    future::{Either, join, select},
 };
 use matrix_sdk::{
     Client,
@@ -41,6 +41,7 @@ use thiserror::Error;
 use tokio::sync::{
     Mutex as AsyncMutex, OwnedMutexGuard,
     mpsc::{Receiver, Sender},
+    oneshot,
 };
 use tracing::{Instrument, Level, Span, error, info, instrument, trace, warn};
 
@@ -380,9 +381,12 @@ impl SyncTaskSupervisor {
         sender: Sender<TerminationReport>,
         parent_span: Span,
     ) -> (JoinHandle<()>, JoinHandle<()>) {
+        let (room_list_started_sender, room_list_started) = oneshot::channel();
+        let (encryption_started_sender, encryption_started) = oneshot::channel();
+
         // First, take care of the room list.
         let room_list_task = spawn(
-            Self::room_list_sync_task(room_list_service, sender.clone())
+            Self::room_list_sync_task(room_list_service, sender.clone(), room_list_started_sender)
                 .instrument(parent_span.clone()),
         );
 
@@ -392,9 +396,14 @@ impl SyncTaskSupervisor {
                 encryption_sync_service,
                 sender.clone(),
                 sync_permit_guard.acquire().await,
+                encryption_started_sender,
             )
             .instrument(parent_span),
         );
+
+        // Wait until both syncs listen for requests to stop. An earlier request would
+        // get lost, and then the supervisor would wait forever for their tasks to end.
+        let _ = join(room_list_started, encryption_started).await;
 
         (room_list_task, encryption_sync_task)
     }
@@ -403,9 +412,11 @@ impl SyncTaskSupervisor {
         encryption_sync: Arc<EncryptionSyncService>,
         sender: Sender<TerminationReport>,
         sync_permit_guard: OwnedMutexGuard<EncryptionSyncPermit>,
+        started_sender: oneshot::Sender<()>,
     ) {
         let encryption_sync_stream = encryption_sync.sync(sync_permit_guard);
         let mut encryption_sync_stream = pin!(encryption_sync_stream);
+        let _ = started_sender.send(());
 
         let termination_report = loop {
             match encryption_sync_stream.next().await {
@@ -439,9 +450,11 @@ impl SyncTaskSupervisor {
     async fn room_list_sync_task(
         room_list_service: Arc<RoomListService>,
         sender: Sender<TerminationReport>,
+        started_sender: oneshot::Sender<()>,
     ) {
         let room_list_stream = room_list_service.sync();
         let mut room_list_stream = pin!(room_list_stream);
+        let _ = started_sender.send(());
 
         let termination_report = loop {
             match room_list_stream.next().await {
