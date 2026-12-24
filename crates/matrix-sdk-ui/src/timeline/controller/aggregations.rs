@@ -133,6 +133,8 @@ pub(crate) enum AggregationKind {
     /// Our own pending redactions are applied reversibly, sent or remote ones
     /// irreversibly; see [`Aggregation::is_local`].
     Redaction {
+        /// The user who redacted the event.
+        sender: OwnedUserId,
         /// The reason given with the redaction, if any.
         reason: Option<String>,
     },
@@ -298,6 +300,7 @@ impl Aggregation {
 
         let mut redacted = unredacted.redact(&rules.redaction, true);
         redacted.redaction_send_state = event.redaction_send_state.clone();
+        redacted.redacted_by = event.redacted_by.clone();
         redacted.redaction_reason = event.redaction_reason.clone();
         *event = Cow::Owned(redacted);
 
@@ -328,7 +331,7 @@ impl Aggregation {
                 }
             }
 
-            AggregationKind::Redaction { reason } => {
+            AggregationKind::Redaction { sender, reason } => {
                 let is_local = self.is_local();
                 let is_local_redacted =
                     event.content().is_redacted() && event.unredacted_item.is_some();
@@ -346,6 +349,7 @@ impl Aggregation {
                 } else {
                     let mut new_item = event.redact(&rules.redaction, is_local);
                     new_item.redaction_send_state = self.send_state.clone();
+                    new_item.redacted_by = Some(sender.clone());
                     new_item.redaction_reason = reason.clone();
                     *event = Cow::Owned(new_item);
                     ApplyAggregationResult::UpdatedItem

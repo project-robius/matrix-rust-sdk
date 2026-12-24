@@ -925,7 +925,10 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
         }
 
         let target = TimelineEventItemId::EventId(redacted.clone());
-        let aggregation = self.new_aggregation(AggregationKind::Redaction { reason });
+        let aggregation = self.new_aggregation(AggregationKind::Redaction {
+            sender: self.ctx.sender.clone(),
+            reason,
+        });
         self.meta.aggregations.add(target.clone(), aggregation.clone());
 
         find_item_and_apply_aggregation(
@@ -1115,11 +1118,14 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
         );
 
         // An event the server already redacted carries the redaction in its
-        // `unsigned.redacted_because`; keep its reason like a pending one's.
+        // `unsigned.redacted_because`; keep its sender and reason like a pending
+        // one's.
         if item.content().is_redacted()
             && let Flow::Remote { raw_event, .. } = &self.ctx.flow
+            && let Some(redaction) = redacted_because(raw_event)
         {
-            item.redaction_reason = redaction_reason(raw_event);
+            item.redacted_by = redaction.sender;
+            item.redaction_reason = redaction.content.and_then(|content| content.reason);
         }
 
         // Apply any pending or stashed aggregations.
@@ -1546,22 +1552,27 @@ fn transfer_details(new_item: &mut EventTimelineItem, old_item: &EventTimelineIt
     }
 }
 
-/// The reason found in a redacted event's `unsigned.redacted_because`, if any.
-fn redaction_reason(raw_event: &Raw<AnySyncTimelineEvent>) -> Option<String> {
+/// The parts of a redaction that we need from a redacted event.
+#[derive(serde::Deserialize)]
+struct RedactedBecause {
+    sender: Option<OwnedUserId>,
+    content: Option<RedactionContent>,
+}
+
+#[derive(serde::Deserialize)]
+struct RedactionContent {
+    reason: Option<String>,
+}
+
+/// The redaction found in a redacted event's `unsigned.redacted_because`, if
+/// any.
+fn redacted_because(raw_event: &Raw<AnySyncTimelineEvent>) -> Option<RedactedBecause> {
     #[derive(serde::Deserialize)]
     struct Unsigned {
         redacted_because: Option<RedactedBecause>,
     }
-    #[derive(serde::Deserialize)]
-    struct RedactedBecause {
-        content: Option<Content>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Content {
-        reason: Option<String>,
-    }
 
-    raw_event.get_field::<Unsigned>("unsigned").ok().flatten()?.redacted_because?.content?.reason
+    raw_event.get_field::<Unsigned>("unsigned").ok().flatten()?.redacted_because
 }
 
 /// Extract the shortcode of a custom emoji reaction from its raw event, if it
