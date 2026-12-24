@@ -52,7 +52,7 @@ indexed_db_futures = { version = "0.7.0", package = "matrix_indexed_db_futures",
 indexmap = { version = "2.14.2", default-features = false }
 insta = { version = "1.49.0", features = ["json", "redactions"] }
 itertools = { version = "0.15.0", default-features = false, features = ["use_std"] }
-jiff = { version = "1.1.0", default-features = false, features = ["std", "tz-system"] }
+jiff = { version = "1.1.0", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform", "tzdb-concatenated", "tzdb-zoneinfo"] }
 js-sys = { version = "0.3.107", default-features = false, features = ["std"] }
 mime = { version = "0.3.18", default-features = false }
 oauth2 = { version = "5.0.0", default-features = false, features = ["timing-resistant-secret-traits"] }
