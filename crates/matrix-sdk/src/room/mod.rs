@@ -51,7 +51,7 @@ use matrix_sdk_base::{
     notification_settings::remove_push_rules_for_encrypted_events,
     serde_helpers::extract_relation,
     store::{StateStoreExt, ThreadSubscriptionStatus},
-    sync::{JoinedRoomUpdate, RoomUpdates},
+    sync::{JoinedRoomUpdate, LeftRoomUpdate, RoomUpdates},
 };
 #[cfg(feature = "e2e-encryption")]
 use matrix_sdk_base::{crypto::RoomEventDecryptionResult, deserialized_responses::EncryptionInfo};
@@ -534,6 +534,23 @@ impl Room {
         }
 
         maybe_this_room_failed_with.map_or(Ok(()), Err)
+    }
+
+    /// Mark this room as left on this client only, without sending anything to
+    /// the homeserver.
+    ///
+    /// Use this if the user left this room, or declined the invite to it, with
+    /// another client, but no sync mentioned that. For example, Synapse usually
+    /// doesn't mention a room anymore once the user has forgotten it.
+    pub async fn mark_as_left(&self) -> Result<()> {
+        self.client.base_client().room_left(self.room_id()).await?;
+
+        // Tell everyone who only follows the room updates, as a sync would have.
+        let mut updates = RoomUpdates::default();
+        updates.left.insert(self.room_id().to_owned(), LeftRoomUpdate::default());
+        let _ = self.client.inner.room_updates_sender.send(updates);
+
+        Ok(())
     }
 
     /// Join this room.
