@@ -529,6 +529,15 @@ trait ReadReceiptsExt {
 
     fn reset(&mut self);
 
+    /// Add what the previous counts had from events that aren't loaded
+    /// (anymore), after all loaded events were counted.
+    fn keep_unloaded(
+        &mut self,
+        prev: &ReadReceipts,
+        linked_chunk: &EventLinkedChunk,
+        counted: &Counted,
+    );
+
     /// Try to find the event to which the receipt attaches to, and if found,
     /// will update the notification count in the room.
     ///
@@ -598,6 +607,27 @@ impl ReadReceiptsExt for ReadReceipts {
         self.num_notifications = 0;
         self.num_mentions = 0;
         self.mentions.clear();
+    }
+
+    fn keep_unloaded(
+        &mut self,
+        prev: &ReadReceipts,
+        linked_chunk: &EventLinkedChunk,
+        counted: &Counted,
+    ) {
+        // We only know how many there were, but not which ones, so there may be more.
+        self.num_unread = max(self.num_unread, prev.num_unread);
+        self.num_notifications = max(self.num_notifications, prev.num_notifications);
+
+        for event_id in &prev.mentions {
+            if linked_chunk.find_event(event_id).is_none()
+                && !counted.mentions.contains(event_id)
+                && !self.has_seen_mentions_in(event_id)
+            {
+                self.num_mentions += 1;
+                self.mentions.push(event_id.clone());
+            }
+        }
     }
 
     /// Try to find the event to which the receipt attaches to, and if found,
@@ -1203,6 +1233,7 @@ where
     //
     // In that case, the number of unreads is _at most_ the number of processed
     // events. Reset the number of unreads, and recount them all.
+    let prev_read_receipts = read_receipts.clone();
     read_receipts.reset();
 
     let mut counted = Counted::default();
@@ -1212,6 +1243,12 @@ where
         .filter_map(|(_pos, event)| event_filter.filter(event).then_some(event))
     {
         read_receipts.process_event_once(event, user_id, &mut counted);
+    }
+
+    // The events that were counted before may not be loaded anymore, e.g. because
+    // the timeline was cleared. They're still unread, unless there's a newer receipt.
+    if read_receipts.latest_pending.is_none() {
+        read_receipts.keep_unloaded(&prev_read_receipts, linked_chunk, &counted);
     }
 
     debug!(?read_receipts, "no better receipt");

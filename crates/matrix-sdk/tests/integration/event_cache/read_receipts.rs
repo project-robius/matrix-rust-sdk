@@ -422,9 +422,9 @@ async fn test_redaction_does_not_increment_unread() {
 /// `handle_sync()`, so the unread count is recomputed against the pre-gap
 /// events and stays unchanged immediately after the gappy sync. The shrink then
 /// clears those events from memory, so the _subsequent_ normal sync only sees
-/// the newly-arrived event when recomputing, yielding a count of 1.
+/// the newly-arrived event when recomputing, but the count doesn't drop.
 #[async_test]
-async fn test_gappy_sync_keeps_then_next_sync_resets_unread_count() {
+async fn test_gappy_sync_and_next_sync_keep_unread_count() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
@@ -480,13 +480,9 @@ async fn test_gappy_sync_keeps_then_next_sync_resets_unread_count() {
     assert_let_timeout!(Ok(_) = room_cache_updates.recv());
 
     // The gappy sync cleared "$1" and "$2" from the linked chunk, so this sync
-    // only sees "$3" when recomputing the unread count, yielding 1.
-    //
-    // But this is incorrect, as the number should be _at least_ 2, and the SDK
-    // should keep on showing this number in this case.
-    //
-    // TODO: fix it :-)
-    assert_eq!(room.num_unread_messages(), 1);
+    // only sees "$3" when recomputing the unread count. But there are _at least_
+    // 2 unread messages, so it keeps on showing this number.
+    assert_eq!(room.num_unread_messages(), 2);
 }
 
 /// Test that messages with mentions increment the number of mentions.
