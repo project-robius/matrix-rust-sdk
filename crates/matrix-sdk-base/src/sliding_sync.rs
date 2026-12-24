@@ -1548,9 +1548,9 @@ mod tests {
             .await
             .expect("Failed to process sync");
 
-        // The room is NOT left because state events from `timeline` must be
-        // IGNORED!
-        assert_eq!(client.get_room(room_id).unwrap().state(), RoomState::Joined);
+        // The room is left. Other state events from `timeline` must be ignored, but once
+        // nobody on the homeserver is in the room anymore, this one is only there.
+        assert_eq!(client.get_room(room_id).unwrap().state(), RoomState::Left);
     }
 
     #[async_test]

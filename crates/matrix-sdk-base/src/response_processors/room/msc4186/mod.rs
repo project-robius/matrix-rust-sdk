@@ -77,6 +77,26 @@ pub async fn update_any_room(
     let state = State::from_msc4186(room_response.required_state.clone());
     let mut raw_state_events = state.collect(&[]);
 
+    // There's one exception: once nobody on our homeserver is in the room anymore,
+    // the homeserver drops the room's state. If we were the last one, it only
+    // mentions in the `timeline` that we left, or that someone removed us.
+    let is_own_membership = |event: &RawStateEventWithKeys<AnySyncStateEvent>| {
+        event.event_type == StateEventType::RoomMember && event.state_key == user_id.as_str()
+    };
+    if !raw_state_events.iter().any(is_own_membership)
+        && let Some(mut event) = room_response
+            .timeline
+            .iter()
+            .rev()
+            .filter_map(RawStateEventWithKeys::try_from_raw_timeline_event)
+            .find(is_own_membership)
+        && let Some(member) =
+            event.deserialize_as(|event| as_variant!(event, AnySyncStateEvent::RoomMember))
+        && matches!(member.membership(), MembershipState::Leave | MembershipState::Ban)
+    {
+        raw_state_events.push(event);
+    }
+
     let state_store = notification.state_store;
 
     // Find or create the room in the store
