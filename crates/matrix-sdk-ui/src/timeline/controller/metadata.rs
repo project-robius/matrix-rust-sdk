@@ -198,10 +198,10 @@ impl TimelineMetadata {
         Self { active_call: active_call_info, ..self }
     }
 
-    pub(super) fn clear(&mut self) {
+    pub(super) fn clear(&mut self, dropped_items: &Vector<Arc<TimelineItem>>) {
         // Note: we don't clear the next internal id to avoid bad cases of stale
         // unique ids across timeline clears.
-        self.aggregations.clear();
+        self.aggregations.clear(dropped_items);
         self.replies.clear();
         // Keep the fully read marker: it's room account data, not tied to the
         // cleared events. The read marker item is placed again as events come

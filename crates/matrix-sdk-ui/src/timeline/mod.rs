@@ -18,7 +18,6 @@
 
 use std::{fs, iter, path::PathBuf, sync::Arc};
 
-use algorithms::rfind_event_by_item_id;
 use event_item::TimelineItemHandle;
 use eyeball::Subscriber;
 use eyeball_im::VectorDiff;
@@ -61,10 +60,7 @@ use subscriber::TimelineWithDropHandle;
 use thiserror::Error;
 use tracing::{instrument, trace, warn};
 
-use self::{
-    algorithms::rfind_event_by_id, controller::TimelineController, futures::SendAttachment,
-    tasks::CacheUpdateBarrier,
-};
+use self::{controller::TimelineController, futures::SendAttachment, tasks::CacheUpdateBarrier};
 use crate::timeline::controller::{CryptoDropHandles, SendReceiptDecision};
 
 mod algorithms;
@@ -306,15 +302,14 @@ impl Timeline {
     /// Get the current timeline item for the given event ID, if any.
     ///
     /// Will return a remote event, _or_ a local echo that has been sent but not
-    /// yet replaced by a remote echo.
+    /// yet replaced by a remote echo, _or_ a dropped item, see
+    /// [`Timeline::subscribe_to_dropped_items`].
     ///
     /// It's preferable to store the timeline items in the model for your UI, if
     /// possible, instead of just storing IDs and coming back to the timeline
     /// object to look up items.
     pub async fn item_by_event_id(&self, event_id: &EventId) -> Option<EventTimelineItem> {
-        let items = self.controller.items().await;
-        let (_, item) = rfind_event_by_id(&items, event_id)?;
-        Some(item.to_owned())
+        self.controller.find_event(&TimelineEventItemId::EventId(event_id.to_owned())).await
     }
 
     /// Get the edit history for the given event.
@@ -389,6 +384,29 @@ impl Timeline {
         let (items, stream) = self.controller.subscribe().await;
         let stream = TimelineWithDropHandle::new(stream, self.drop_handle.clone());
         (items, stream)
+    }
+
+    /// Subscribe to the items of events that are dropped when the timeline is
+    /// cleared, e.g. because so many events came in at once that some of them
+    /// are missing.
+    ///
+    /// An app can keep showing those until the timeline has loaded them again,
+    /// so that the user doesn't lose their place. As long as there's a
+    /// subscriber, the dropped items are kept, and like the ones in the
+    /// timeline, they can be edited, redacted, and reacted to. Once an event is
+    /// back in the timeline, only its item there is kept up to date.
+    ///
+    /// The app must call [`Self::forget_dropped_items`] when it doesn't show
+    /// them anymore. Until then, clearing the timeline again doesn't add any
+    /// others.
+    pub async fn subscribe_to_dropped_items(&self) -> Subscriber<Vector<Arc<TimelineItem>>> {
+        self.controller.subscribe_to_dropped_items().await
+    }
+
+    /// Forget the items that [`Self::subscribe_to_dropped_items`] is about,
+    /// because the app doesn't show them anymore.
+    pub async fn forget_dropped_items(&self) {
+        self.controller.forget_dropped_items().await;
     }
 
     /// Send a message to the room, and add it to the timeline as a local echo.
@@ -613,8 +631,7 @@ impl Timeline {
         item_id: &TimelineEventItemId,
         new_content: EditedContent,
     ) -> Result<(), Error> {
-        let items = self.items().await;
-        let Some((_pos, item)) = rfind_event_by_item_id(&items, item_id) else {
+        let Some(item) = self.controller.find_event(item_id).await else {
             return Err(Error::EventNotInTimeline(item_id.clone()));
         };
 
@@ -820,8 +837,7 @@ impl Timeline {
         item_id: &TimelineEventItemId,
         reason: Option<&str>,
     ) -> Result<(), Error> {
-        let items = self.items().await;
-        let Some((_pos, event)) = rfind_event_by_item_id(&items, item_id) else {
+        let Some(event) = self.controller.find_event(item_id).await else {
             return Err(RedactError::ItemNotFound(item_id.clone()).into());
         };
 

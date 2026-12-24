@@ -20,7 +20,7 @@ use std::{
 };
 
 use as_variant::as_variant;
-use eyeball::SharedObservable;
+use eyeball::{SharedObservable, Subscriber as EyeballSubscriber};
 use eyeball_im::{VectorDiff, VectorSubscriberStream};
 use eyeball_im_util::vector::{FilterMap, VectorObserverExt};
 use futures_core::Stream;
@@ -59,7 +59,8 @@ use tracing::{
 pub(super) use self::{
     metadata::{RelativePosition, TimelineMetadata},
     observable_items::{
-        AllRemoteEvents, ObservableItems, ObservableItemsEntry, ObservableItemsTransaction,
+        AllRemoteEvents, EventItemPosition, ObservableItems, ObservableItemsEntry,
+        ObservableItemsTransaction,
     },
     state::TimelineState,
     state_transaction::TimelineStateTransaction,
@@ -79,7 +80,6 @@ use crate::{
     timeline::{
         MsgLikeContent, MsgLikeKind, Room, SendTarget, TimelineEventFilterFn,
         TimelineEventFocusThreadMode,
-        algorithms::rfind_event_by_item_id,
         controller::decryption_retry_task::compute_redecryption_candidates,
         date_dividers::DateDividerAdjuster,
         event_item::TimelineItemHandle,
@@ -551,6 +551,33 @@ impl<P: RoomDataProvider> TimelineController<P> {
         self.state.read().await.items.clone_items()
     }
 
+    /// Get the item of an event, even if it has been dropped from the timeline.
+    pub(super) async fn find_event(
+        &self,
+        item_id: &TimelineEventItemId,
+    ) -> Option<EventTimelineItem> {
+        let state = self.state.read().await;
+        let (_, item) = state.items.find_event(item_id)?;
+        Some(item.inner.clone())
+    }
+
+    /// Subscribe to the dropped items, see
+    /// [`Timeline::subscribe_to_dropped_items`].
+    ///
+    /// [`Timeline::subscribe_to_dropped_items`]: super::Timeline::subscribe_to_dropped_items
+    pub(super) async fn subscribe_to_dropped_items(
+        &self,
+    ) -> EyeballSubscriber<Vector<Arc<TimelineItem>>> {
+        self.state.read().await.items.subscribe_to_dropped_items()
+    }
+
+    /// Forget all dropped items.
+    pub(super) async fn forget_dropped_items(&self) {
+        let mut state = self.state.write().await;
+        state.items.forget_dropped_items();
+        state.meta.aggregations.forget_outdated();
+    }
+
     #[cfg(test)]
     pub(super) async fn subscribe_raw(
         &self,
@@ -627,7 +654,7 @@ impl<P: RoomDataProvider> TimelineController<P> {
     ) -> Result<bool, Error> {
         let mut state = self.state.write().await;
 
-        let Some((_, item)) = rfind_event_by_item_id(&state.items, item_id) else {
+        let Some((_, item)) = state.items.find_event(item_id) else {
             warn!("Timeline item not found, can't add reaction");
             return Err(Error::FailedToToggleReaction);
         };
@@ -728,7 +755,7 @@ impl<P: RoomDataProvider> TimelineController<P> {
     ) -> Result<Option<SendHandle>, Error> {
         let state = self.state.read().await;
 
-        let Some((_, item)) = rfind_event_by_item_id(&state.items, item_id) else {
+        let Some((_, item)) = state.items.find_event(item_id) else {
             return Err(Error::EventNotInTimeline(item_id.clone()));
         };
 
@@ -1719,13 +1746,13 @@ impl TimelineController {
     /// replying to, if applicable.
     #[instrument(skip(self))]
     pub(super) async fn fetch_in_reply_to_details(&self, event_id: &EventId) -> Result<(), Error> {
+        let item_id = TimelineEventItemId::EventId(event_id.to_owned());
         let state_guard = self.state.write().await;
-        let (index, item) = rfind_event_by_id(&state_guard.items, event_id)
-            .ok_or(Error::EventNotInTimeline(TimelineEventItemId::EventId(event_id.to_owned())))?;
-        let remote_item = item
-            .as_remote()
-            .ok_or(Error::EventNotInTimeline(TimelineEventItemId::EventId(event_id.to_owned())))?
-            .clone();
+        let (position, item) = state_guard
+            .items
+            .find_event(&item_id)
+            .filter(|(_, item)| item.is_remote_event())
+            .ok_or_else(|| Error::EventNotInTimeline(item_id.clone()))?;
 
         let TimelineItemContent::MsgLike(msglike) = item.content().clone() else {
             debug!("Event is not a message");
@@ -1749,7 +1776,7 @@ impl TimelineController {
         let event = fetch_replied_to_event(
             state_guard,
             &self.state,
-            index,
+            position,
             &item,
             internal_id,
             &msglike,
@@ -1761,8 +1788,8 @@ impl TimelineController {
         // We need to be sure to have the latest position of the event as it
         // might have changed while waiting for the request.
         let mut state = self.state.write().await;
-        let (index, item) = rfind_event_by_id(&state.items, &remote_item.event_id)
-            .ok_or(Error::EventNotInTimeline(TimelineEventItemId::EventId(event_id.to_owned())))?;
+        let (position, item) =
+            state.items.find_event(&item_id).ok_or(Error::EventNotInTimeline(item_id))?;
 
         // Check the state of the event again, it might have been redacted while
         // the request was in-flight.
@@ -1792,7 +1819,7 @@ impl TimelineController {
             in_reply_to: Some(InReplyToDetails { event_id: in_reply_to.event_id, event }),
             thread_summary,
         }));
-        state.items.replace(index, TimelineItem::new(item, internal_id));
+        state.items.replace_event(position, TimelineItem::new(item, internal_id));
 
         Ok(())
     }
@@ -2081,14 +2108,15 @@ impl<P: RoomDataProvider> TimelineController<P> {
 async fn fetch_replied_to_event<P: RoomDataProvider>(
     mut state_guard: RwLockWriteGuard<'_, TimelineState<P>>,
     state_lock: &RwLock<TimelineState<P>>,
-    index: usize,
+    position: EventItemPosition,
     item: &EventTimelineItem,
     internal_id: TimelineUniqueId,
     msglike: &MsgLikeContent,
     in_reply_to: &EventId,
     room: &Room,
 ) -> Result<TimelineDetails<Box<EmbeddedEvent>>, Error> {
-    if let Some((_, item)) = rfind_event_by_id(&state_guard.items, in_reply_to) {
+    let replied_to_id = TimelineEventItemId::EventId(in_reply_to.to_owned());
+    if let Some((_, item)) = state_guard.items.find_event(&replied_to_id) {
         let details = TimelineDetails::Ready(Box::new(EmbeddedEvent::from_timeline_item(&item)));
         trace!("Found replied-to event locally");
         return Ok(details);
@@ -2104,7 +2132,7 @@ async fn fetch_replied_to_event<P: RoomDataProvider>(
         .with_content(TimelineItemContent::MsgLike(msglike.with_in_reply_to(in_reply_to_details)));
 
     let new_timeline_item = TimelineItem::new(event_item, internal_id);
-    state_guard.items.replace(index, new_timeline_item);
+    state_guard.items.replace_event(position, new_timeline_item);
 
     // Don't hold the state lock while the network request is made.
     drop(state_guard);

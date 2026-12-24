@@ -14,13 +14,14 @@
 
 use std::{
     cmp::Ordering,
-    collections::{VecDeque, vec_deque::Iter},
+    collections::{HashMap, VecDeque, vec_deque::Iter},
     iter::{Enumerate, Skip, Take},
     ops::{Deref, RangeBounds},
     sync::Arc,
 };
 
 use bitflags::bitflags;
+use eyeball::{Observable, Subscriber};
 use eyeball_im::{
     ObservableVector, ObservableVectorEntries, ObservableVectorEntry, ObservableVectorTransaction,
     VectorSubscriber,
@@ -28,7 +29,14 @@ use eyeball_im::{
 use imbl::Vector;
 use ruma::EventId;
 
-use super::{TimelineItem, metadata::EventMeta};
+use super::{
+    super::{
+        EventTimelineItem, TimelineEventItemId,
+        algorithms::{EventTimelineItemWithId, rfind_event_by_item_id},
+    },
+    TimelineItem,
+    metadata::EventMeta,
+};
 
 /// An `ObservableItems` is a type similar to
 /// [`ObservableVector<Arc<TimelineItem>>`] except the API is limited and,
@@ -85,6 +93,15 @@ pub struct ObservableItems {
     /// for more info about that, take a look at the documentation for
     /// [`EventMeta::timeline_item_index`].
     all_remote_events: AllRemoteEvents,
+
+    /// The remote events' items that were dropped when the timeline was
+    /// cleared, see [`Timeline::subscribe_to_dropped_items`].
+    ///
+    /// They stay in here when their events are added to the timeline again, but
+    /// from then on, only the item in the timeline is kept up to date.
+    ///
+    /// [`Timeline::subscribe_to_dropped_items`]: crate::Timeline::subscribe_to_dropped_items
+    dropped_items: Observable<Vector<Arc<TimelineItem>>>,
 }
 
 impl ObservableItems {
@@ -96,6 +113,7 @@ impl ObservableItems {
             // enough.
             items: ObservableVector::with_capacity(32),
             all_remote_events: AllRemoteEvents::default(),
+            dropped_items: Default::default(),
         }
     }
 
@@ -121,11 +139,48 @@ impl ObservableItems {
         self.items.clone()
     }
 
+    /// Find the item of an event, even if it has been dropped from the
+    /// timeline.
+    pub fn find_event(
+        &self,
+        item_id: &TimelineEventItemId,
+    ) -> Option<(EventItemPosition, EventTimelineItemWithId<'_>)> {
+        find_event(&self.items, &self.dropped_items, item_id)
+    }
+
+    /// Replace the item of an event at a position given by
+    /// [`Self::find_event`].
+    pub fn replace_event(&mut self, position: EventItemPosition, item: Arc<TimelineItem>) {
+        match position {
+            EventItemPosition::Timeline(index) => {
+                self.replace(index, item);
+            }
+            EventItemPosition::Dropped(index) => {
+                Observable::update(&mut self.dropped_items, |items| {
+                    items.set(index, item);
+                });
+            }
+        }
+    }
+
+    /// Subscribe to the dropped items, which also makes the timeline keep them.
+    pub fn subscribe_to_dropped_items(&self) -> Subscriber<Vector<Arc<TimelineItem>>> {
+        Observable::subscribe(&self.dropped_items)
+    }
+
+    /// Forget all dropped items.
+    pub fn forget_dropped_items(&mut self) {
+        Observable::update_if(&mut self.dropped_items, |items| !std::mem::take(items).is_empty());
+    }
+
     /// Start a new transaction to make multiple updates as one unit.
     pub fn transaction(&mut self) -> ObservableItemsTransaction<'_> {
         ObservableItemsTransaction {
             items: self.items.transaction(),
             all_remote_events: &mut self.all_remote_events,
+            dropped_items: self.dropped_items.clone(),
+            have_dropped_items_changed: false,
+            observable_dropped_items: &mut self.dropped_items,
         }
     }
 
@@ -221,6 +276,36 @@ impl Deref for ObservableItemsEntry<'_> {
 pub struct ObservableItemsTransaction<'observable_items> {
     items: ObservableVectorTransaction<'observable_items, Arc<TimelineItem>>,
     all_remote_events: &'observable_items mut AllRemoteEvents,
+
+    /// The dropped items, including the changes made by this transaction.
+    dropped_items: Vector<Arc<TimelineItem>>,
+    /// Whether [`Self::commit`] has to publish `dropped_items`.
+    have_dropped_items_changed: bool,
+    /// Where to publish them.
+    observable_dropped_items: &'observable_items mut Observable<Vector<Arc<TimelineItem>>>,
+}
+
+/// Where the item of an event is, see [`ObservableItems::find_event`].
+#[derive(Clone, Copy, Debug)]
+pub enum EventItemPosition {
+    /// At this index in the timeline.
+    Timeline(usize),
+    /// At this index in the dropped items.
+    Dropped(usize),
+}
+
+/// Find the item of an event in the timeline, else in the dropped items.
+fn find_event<'a>(
+    items: &'a Vector<Arc<TimelineItem>>,
+    dropped_items: &'a Vector<Arc<TimelineItem>>,
+    item_id: &TimelineEventItemId,
+) -> Option<(EventItemPosition, EventTimelineItemWithId<'a>)> {
+    if let Some((index, item)) = rfind_event_by_item_id(items, item_id) {
+        return Some((EventItemPosition::Timeline(index), item));
+    }
+
+    let (index, item) = rfind_event_by_item_id(dropped_items, item_id)?;
+    Some((EventItemPosition::Dropped(index), item))
 }
 
 impl<'observable_items> ObservableItemsTransaction<'observable_items> {
@@ -268,11 +353,6 @@ impl<'observable_items> ObservableItemsTransaction<'observable_items> {
         event_id: &EventId,
     ) -> Option<&mut EventMeta> {
         self.all_remote_events.get_by_event_id_mut(event_id)
-    }
-
-    /// Get a remote event by using an event ID.
-    pub fn get_remote_event_by_event_id(&self, event_id: &EventId) -> Option<&EventMeta> {
-        self.all_remote_events.get_by_event_id(event_id)
     }
 
     /// Get the position of an event in the events array by its ID.
@@ -425,6 +505,7 @@ impl<'observable_items> ObservableItemsTransaction<'observable_items> {
 
     /// Clear all timeline items and all remote events.
     pub fn clear(&mut self) {
+        self.keep_dropped_items();
         self.items.clear();
         self.all_remote_events.clear();
     }
@@ -470,12 +551,77 @@ impl<'observable_items> ObservableItemsTransaction<'observable_items> {
 
         // Now we can clear all items and remote events: a single
         // `VectorDiff::Clear` for the items!
+        self.keep_dropped_items();
         self.items.clear();
         self.all_remote_events.clear();
 
         // And re-insert few items.
         for item in rescued_items {
             self.items.push_back(item);
+        }
+    }
+
+    /// Keep the remote events' items, which are about to be cleared, as the
+    /// dropped items, if there's any subscriber for those.
+    ///
+    /// If there are some dropped items already, only update those: the app
+    /// still shows them instead of the ones that are being cleared now.
+    fn keep_dropped_items(&mut self) {
+        if Observable::subscriber_count(self.observable_dropped_items) == 0 {
+            return;
+        }
+
+        let remote_items = self
+            .items
+            .iter()
+            .filter(|item| item.as_event().is_some_and(EventTimelineItem::is_remote_event));
+
+        if self.dropped_items.is_empty() {
+            self.dropped_items = remote_items.cloned().collect();
+        } else {
+            let remote_items: HashMap<_, _> = remote_items
+                .filter_map(|item| Some((item.as_event()?.event_id()?, item)))
+                .collect();
+
+            for dropped_item in self.dropped_items.iter_mut() {
+                if let Some(item) = dropped_item
+                    .as_event()
+                    .and_then(EventTimelineItem::event_id)
+                    .and_then(|event_id| remote_items.get(event_id))
+                {
+                    *dropped_item = Arc::clone(item);
+                }
+            }
+        }
+
+        self.have_dropped_items_changed = true;
+    }
+
+    /// Get all dropped items.
+    pub fn dropped_items(&self) -> &Vector<Arc<TimelineItem>> {
+        &self.dropped_items
+    }
+
+    /// Find the item of an event, even if it has been dropped from the
+    /// timeline.
+    pub fn find_event(
+        &self,
+        item_id: &TimelineEventItemId,
+    ) -> Option<(EventItemPosition, EventTimelineItemWithId<'_>)> {
+        find_event(&self.items, &self.dropped_items, item_id)
+    }
+
+    /// Replace the item of an event at a position given by
+    /// [`Self::find_event`].
+    pub fn replace_event(&mut self, position: EventItemPosition, item: Arc<TimelineItem>) {
+        match position {
+            EventItemPosition::Timeline(index) => {
+                self.replace(index, item);
+            }
+            EventItemPosition::Dropped(index) => {
+                self.dropped_items.set(index, item);
+                self.have_dropped_items_changed = true;
+            }
         }
     }
 
@@ -530,7 +676,13 @@ impl<'observable_items> ObservableItemsTransaction<'observable_items> {
     /// Commit this transaction, persisting the changes and notifying
     /// subscribers.
     pub fn commit(self) {
-        self.items.commit()
+        self.items.commit();
+
+        // Publish these after the items, so that subscribers see first that the
+        // timeline was cleared.
+        if self.have_dropped_items_changed {
+            Observable::set(self.observable_dropped_items, self.dropped_items);
+        }
     }
 }
 

@@ -37,9 +37,14 @@
 //! to cater for the first use case, and to never lose any aggregations in the
 //! second use case.
 
-use std::{borrow::Cow, collections::HashMap, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use as_variant::as_variant;
+use imbl::Vector;
 use matrix_sdk::{
     check_validity_of_replacement_events, deserialized_responses::EncryptionInfo,
     send_queue::SendHandle,
@@ -57,7 +62,7 @@ use ruma::{
 };
 use tracing::{error, info, trace, warn};
 
-use super::{ObservableItemsTransaction, rfind_event_by_item_id};
+use super::ObservableItemsTransaction;
 use crate::timeline::{
     BeaconInfo, EventSendState, EventTimelineItem, LiveLocationState, MsgLikeContent, MsgLikeKind,
     PollState, ReactionInfo, TimelineEventItemId, TimelineItem, TimelineItemContent,
@@ -189,6 +194,13 @@ pub(crate) struct Aggregation {
 
     /// Lets one of our local echoes be aborted while it's still pending.
     pub send_handle: Option<SendHandle>,
+
+    /// Whether the timeline has been cleared since the server sent us this one.
+    ///
+    /// Then it only counts for an item that was dropped from the timeline: when
+    /// that item is added again, the server has sent this one again too, unless
+    /// it's gone by now.
+    pub is_outdated: bool,
 }
 
 /// Get the poll state from a given [`TimelineItemContent`].
@@ -248,7 +260,7 @@ fn rtc_notification_declinations_from_item<'a>(
 impl Aggregation {
     /// Create an aggregation received from the server.
     pub fn new(own_id: TimelineEventItemId, kind: AggregationKind) -> Self {
-        Self { kind, own_id, send_state: None, send_handle: None }
+        Self { kind, own_id, send_state: None, send_handle: None, is_outdated: false }
     }
 
     /// Create an aggregation for one of our local echoes.
@@ -262,6 +274,7 @@ impl Aggregation {
             own_id,
             send_state: Some(EventSendState::NotSentYet { progress: None }),
             send_handle,
+            is_outdated: false,
         }
     }
 
@@ -588,11 +601,39 @@ impl Aggregations {
     /// Clear all the known aggregations from all the mappings, except for our
     /// own ones that haven't come back from the server yet: the others are
     /// added again along with the events.
-    pub fn clear(&mut self) {
-        self.related_events.retain(|_, aggregations| {
-            aggregations.retain(|agg| agg.send_state.is_some());
-            !aggregations.is_empty()
-        });
+    ///
+    /// This also keeps the reactions to the dropped items, since those can
+    /// still be redacted. The dropped items include all other aggregations.
+    pub fn clear(&mut self, dropped_items: &Vector<Arc<TimelineItem>>) {
+        let dropped_items: HashSet<_> =
+            dropped_items.iter().filter_map(|item| Some(item.as_event()?.identifier())).collect();
+
+        for (target, aggregations) in &mut self.related_events {
+            let is_dropped = dropped_items.contains(target);
+            aggregations.retain_mut(|agg| {
+                agg.is_outdated = agg.send_state.is_none();
+                !agg.is_outdated
+                    || is_dropped && matches!(agg.kind, AggregationKind::Reaction { .. })
+            });
+        }
+
+        self.update_mappings();
+        self.pending_beacon_stops.clear();
+    }
+
+    /// Forget the reactions to the dropped items that [`Self::clear`] has kept.
+    pub fn forget_outdated(&mut self) {
+        for aggregations in self.related_events.values_mut() {
+            aggregations.retain(|agg| !agg.is_outdated);
+        }
+
+        self.update_mappings();
+    }
+
+    /// Update the mappings after aggregations were removed from the lists in
+    /// `related_events`.
+    fn update_mappings(&mut self) {
+        self.related_events.retain(|_, aggregations| !aggregations.is_empty());
         self.inverted_map = self
             .related_events
             .iter()
@@ -600,7 +641,6 @@ impl Aggregations {
                 aggregations.iter().map(|agg| (agg.own_id.clone(), target.clone()))
             })
             .collect();
-        self.pending_beacon_stops.clear();
     }
 
     /// Stash a [`AggregationKind::BeaconStop`] that arrived before its target
@@ -792,7 +832,7 @@ impl Aggregations {
             _ => self.applied_to(target).find(|agg| agg.own_id == aggregation.own_id),
         };
 
-        let Some((item_pos, item)) = rfind_event_by_item_id(items, target) else {
+        let Some((item_pos, item)) = items.find_event(target) else {
             info!("missing related-to item ({target:?}) for aggregation {:?}", aggregation.own_id);
             return;
         };
@@ -821,7 +861,7 @@ impl Aggregations {
         if updated {
             trace!("updated the item of a removed or redacted aggregation");
             let new_item = TimelineItem::new(cowed.into_owned(), item.internal_id.to_owned());
-            items.replace(item_pos, new_item);
+            items.replace_event(item_pos, new_item);
         }
     }
 
@@ -856,6 +896,17 @@ impl Aggregations {
             && let Some(live_location) = event.content().as_live_location_state()
         {
             self.promote_pending_beacon_stop(sender, event_id.clone(), &live_location.beacon_info);
+        }
+
+        // If the item was dropped before, the reactions that it had back then
+        // don't count anymore.
+        if let Some(aggregations) = self.related_events.get_mut(item_id) {
+            aggregations.retain(|agg| {
+                if agg.is_outdated {
+                    self.inverted_map.remove(&agg.own_id);
+                }
+                !agg.is_outdated
+            });
         }
 
         // Redactions come last: if one of our own gets cancelled, then all the
@@ -981,14 +1032,14 @@ impl Aggregations {
         if sent_redaction {
             // A sent redaction becomes irreversible: reapply it.
             find_item_and_apply_aggregation(self, items, &target, updated, rules);
-        } else if let Some((idx, item)) = rfind_event_by_item_id(items, &target) {
+        } else if let Some((item_pos, item)) = items.find_event(&target) {
             let siblings = self.related_events.get(&target).map(Vec::as_slice).unwrap_or(&[]);
             let mut cowed = Cow::Borrowed(&*item);
             if updated
                 .change_item(&mut cowed, rules, |event| updated.apply_send_state(siblings, event))
             {
                 let new_item = TimelineItem::new(cowed.into_owned(), item.internal_id.to_owned());
-                items.replace(idx, new_item);
+                items.replace_event(item_pos, new_item);
             }
         } else {
             trace!("couldn't find aggregation's target {target:?} to reflect its send state");
@@ -1394,7 +1445,7 @@ pub(crate) fn find_item_and_apply_aggregation(
         return None;
     }
 
-    let Some((idx, event_item)) = rfind_event_by_item_id(items, target) else {
+    let Some((item_pos, event_item)) = items.find_event(target) else {
         trace!("couldn't find aggregation's target {target:?}");
         return None;
     };
@@ -1423,7 +1474,7 @@ pub(crate) fn find_item_and_apply_aggregation(
 
     let new_event_item = cowed.into_owned();
     let new_item = TimelineItem::new(new_event_item.clone(), event_item.internal_id.to_owned());
-    items.replace(idx, new_item);
+    items.replace_event(item_pos, new_item);
 
     (aggregation.is_redaction() || new_event_item.unredacted_item.is_none())
         .then_some(new_event_item)
