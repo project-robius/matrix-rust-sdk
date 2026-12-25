@@ -382,12 +382,14 @@ impl TimelineMetadata {
             (Some(from), Some(to)) => {
                 if from >= to {
                     // The read marker can't move backwards.
-                    if from + 1 == items.len() {
+                    let has_nothing_after = from + 1 == items.len();
+                    if has_nothing_after {
                         // The read marker has nothing after it. An item
                         // disappeared; remove it.
                         items.remove(from);
                     }
-                    self.has_up_to_date_read_marker_item = true;
+                    // If it was removed, the next event might require it again.
+                    self.has_up_to_date_read_marker_item = !has_nothing_after;
                     return;
                 }
 

@@ -1092,13 +1092,43 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
         self.meta.update_read_marker(&mut self.items);
     }
 
+    /// Remove the read marker item if it's in the wrong place, and return
+    /// whether that was the case.
+    ///
+    /// It has to be after the fully read event, and right before an event that's
+    /// not sent by us. That changes if those events are moved, or removed, e.g.
+    /// because an event turned out to be an edit once it was decrypted.
+    fn remove_misplaced_read_marker_item(&mut self, fully_read_event_id: Option<&EventId>) -> bool {
+        let mut is_misplaced = true;
+        let mut is_before_fully_read_event = false;
+
+        for (idx, item) in self.items.iter_remotes_region().rev() {
+            if let Some(event) = item.as_event() {
+                is_before_fully_read_event |=
+                    event.event_id().is_some_and(|id| Some(id) == fully_read_event_id);
+                is_misplaced =
+                    is_before_fully_read_event || event.sender() == self.meta.own_user_id;
+            } else if item.is_read_marker() {
+                if is_misplaced {
+                    self.items.remove(idx);
+                }
+                return is_misplaced;
+            }
+        }
+
+        false
+    }
+
     pub(super) fn commit(mut self) {
         let fully_read_event_id =
             self.meta.resolve_fully_read_event_id(self.items.all_remote_events());
 
         // The read marker item was placed as soon as there was an event for it,
-        // but a better one may have been added since then.
-        if self.meta.read_marker_item_event_id != fully_read_event_id {
+        // but a better one may have been added since then, or the events around it
+        // may have been removed or moved.
+        if self.remove_misplaced_read_marker_item(fully_read_event_id.as_deref())
+            || self.meta.read_marker_item_event_id != fully_read_event_id
+        {
             self.meta.update_read_marker(&mut self.items);
         }
 
