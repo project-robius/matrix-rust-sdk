@@ -55,7 +55,7 @@ use tokio::sync::{
     broadcast::{Receiver, Sender, channel},
     mpsc,
 };
-use tracing::{info, instrument, trace};
+use tracing::{info, instrument, trace, warn};
 
 use crate::{
     Client,
@@ -85,7 +85,7 @@ pub use self::{
         event_focused::{EventFocusThreadMode, EventFocusedCache, EventFocusedCacheKey},
         pagination::{BackPaginationOutcome, PaginationStatus},
         pinned_events::PinnedEventsCache,
-        read_receipts::is_implicit_read_receipt,
+        read_receipts::{is_implicit_read_receipt, marks_as_unread},
         room::{
             RoomEventCache, RoomEventCacheGenericUpdate, RoomEventCacheUpdate,
             pagination::RoomPagination,
@@ -606,6 +606,37 @@ impl EventCache {
     /// This will notify any live observers that the room has been cleared.
     pub async fn clear_all_rooms(&self) -> Result<()> {
         self.inner.clear_all_rooms(&HashSet::new()).await
+    }
+
+    /// Check which unread messages still notify the user by their current push
+    /// rules, and update each room's [`ReadReceipts::notifying_messages`].
+    ///
+    /// Call this after the push rules changed. It only goes through the messages
+    /// that notified the user when they came in, so that they notify the user
+    /// again if the push rules are changed back.
+    ///
+    /// [`ReadReceipts::notifying_messages`]: matrix_sdk_base::read_receipts::ReadReceipts::notifying_messages
+    pub async fn recheck_notifying_messages(&self) -> crate::Result<()> {
+        let mut result = Ok(());
+
+        for room in self.inner.client()?.joined_rooms() {
+            let read_receipts = room.read_receipts();
+
+            // While there's a pending receipt, there can be more unread messages than that.
+            if read_receipts.num_unread == 0 && read_receipts.latest_pending.is_none() {
+                continue;
+            }
+
+            let (room_event_cache, _drop_handles) = self.room(room.room_id()).await?;
+
+            // One room mustn't keep the others from being updated.
+            if let Err(error) = room_event_cache.recheck_notifying_messages().await {
+                warn!(room_id = %room.room_id(), "Failed to recheck the unread messages: {error}");
+                result = Err(error);
+            }
+        }
+
+        result
     }
 
     /// Subscribe to room _generic_ updates.

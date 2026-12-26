@@ -27,6 +27,9 @@ use matrix_sdk_common::ring_buffer::RingBuffer;
 use ruma::{EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedUserId};
 use serde::{Deserialize, Serialize};
 
+/// How many messages [`ReadReceipts::notifying_messages`] lists at most.
+pub const MAX_NOTIFYING_MESSAGES: usize = 32;
+
 /// The latest read receipt known for a room.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct LatestReadReceipt {
@@ -88,6 +91,11 @@ pub struct ReadReceipts {
     pub num_unread: u64,
 
     /// Does the room have unread events that should notify?
+    ///
+    /// This goes by the push rules from when each event came in, and it also
+    /// counts events that aren't messages, like redactions. It can be too high
+    /// while the last read event isn't loaded.
+    /// [`Self::notifying_messages`] is more precise.
     pub num_notifications: u64,
 
     /// Does the room have messages causing highlights for the users? (aka
@@ -99,6 +107,15 @@ pub struct ReadReceipts {
     /// An edit that added a mention is in here itself, not the event it edits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<OwnedEventId>,
+
+    /// The newest unread messages that notified the user when they came in, and
+    /// that still would by the current push rules, from newest to oldest.
+    ///
+    /// It has all of them, unless there are more than
+    /// [`MAX_NOTIFYING_MESSAGES`]. The app has to call
+    /// `EventCache::recheck_notifying_messages()` after the push rules changed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notifying_messages: Vec<OwnedEventId>,
 
     /// The unread mentions in the room's threads, in no particular order, if
     /// thread support is enabled. The counts above don't include them.
@@ -162,6 +179,7 @@ impl Default for ReadReceipts {
             num_notifications: Default::default(),
             num_mentions: Default::default(),
             mentions: Default::default(),
+            notifying_messages: Default::default(),
             thread_mentions: Default::default(),
             thread_mentions_since: Default::default(),
             thread_mentions_gap: Default::default(),

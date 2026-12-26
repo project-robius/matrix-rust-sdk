@@ -95,6 +95,19 @@
 //! didn't get a new better receipt that matched known events. In that case, we
 //! can just consider that all the events are new, and count them as such.
 //!
+//! ### Unread events that aren't loaded
+//!
+//! The counts only go through the loaded events. While the last read event isn't
+//! one of them, the unread mentions and the messages that notify the user are
+//! remembered from when they were loaded (see [`list_unloaded_events`]).
+//!
+//! ### Changed push rules
+//!
+//! An event keeps the push actions that it had when it came in. If the user
+//! changes their push rules, [`EventCache::recheck_notifying_messages`] marks
+//! the unread messages that wouldn't notify them anymore (see
+//! [`set_still_notifies`]).
+//!
 //! ### Ignored users
 //!
 //! The homeserver doesn't return the events of ignored users. If the latest
@@ -105,11 +118,12 @@
 //! event we never got is treated the same way, by the time of the receipt.
 //!
 //! [`RoomInfo`]: crate::RoomInfo
+//! [`EventCache::recheck_notifying_messages`]: super::super::EventCache::recheck_notifying_messages
 //! [`RoomEventCache`]: super::room::RoomEventCache
 //! [`ThreadEventCache`]: super::thread::ThreadEventCache
 
 use std::{
-    cmp::max,
+    cmp::{Reverse, max},
     collections::{BTreeMap, HashMap, HashSet},
     iter::once,
     mem::take,
@@ -126,8 +140,8 @@ use matrix_sdk_base::{
         Gap,
         store::{DEFAULT_CHUNK_CAPACITY, EventCacheStoreLockGuard},
     },
-    linked_chunk::{Chunk, ChunkContent, LinkedChunkId, RawChunk},
-    read_receipts::{LatestReadReceipt, ReadReceipts, UnreadThreadMention},
+    linked_chunk::{Chunk, ChunkContent, ChunkIdentifier, LinkedChunkId, RawChunk},
+    read_receipts::{LatestReadReceipt, MAX_NOTIFYING_MESSAGES, ReadReceipts, UnreadThreadMention},
     serde_helpers::extract_relation,
     store::DynStateStore,
 };
@@ -148,7 +162,7 @@ use ruma::{
         relation::RelationType,
         room::member::MembershipChange,
     },
-    push::Action,
+    push::{Action, Tweak},
     serde::Raw,
 };
 use serde::de::IgnoredAny;
@@ -335,12 +349,15 @@ pub(in super::super) async fn leave_out_ignored_users(
             ThreadingSupport::Enabled { .. }
         );
 
-        // What the ignored events contribute to the unread counts.
+        // What the ignored events contribute to the unread counts, and what the others
+        // do.
         let mut ignored = ReadReceipts {
             seen_mentions: read_receipts.seen_mentions.clone(),
             ..Default::default()
         };
+        let mut remaining = ignored.clone();
         let mut counted = Counted::default();
+        let mut counted_remaining = Counted::default();
         let mut is_unread = true;
 
         let linked_chunk_id = LinkedChunkId::Room(room_id);
@@ -366,17 +383,22 @@ pub(in super::super) async fn leave_out_ignored_users(
                     }
                 }
 
-                // Look for the ignored events up to the receipt, and for one that isn't
-                // ignored from there on.
-                if is_ignored(event) != is_unread
-                    || with_threading_support && is_in_thread(event, store, room_id).await?
-                {
+                if with_threading_support && is_in_thread(event, store, room_id).await? {
                     continue;
                 }
 
+                // Sort all events up to the receipt, and look for one that isn't ignored from
+                // there on.
                 if is_unread {
-                    ignored.process_event_once(event, room.own_user_id(), &mut counted);
-                } else if let Some(receipt) = receipt_on(event) {
+                    let (read_receipts, counted) = if is_ignored(event) {
+                        (&mut ignored, &mut counted)
+                    } else {
+                        (&mut remaining, &mut counted_remaining)
+                    };
+                    read_receipts.process_event_once(event, room.own_user_id(), counted);
+                } else if !is_ignored(event)
+                    && let Some(receipt) = receipt_on(event)
+                {
                     read_receipts.replace_latest_active(receipt);
                     break 'chunks;
                 }
@@ -391,6 +413,18 @@ pub(in super::super) async fn leave_out_ignored_users(
         read_receipts.num_mentions =
             read_receipts.num_mentions.saturating_sub(ignored.num_mentions);
         read_receipts.mentions.retain(|event_id| !ignored.mentions.contains(event_id));
+
+        // If there were too many to list all of them, older ones can take the place of
+        // the ignored ones.
+        let notifying_messages = &mut read_receipts.notifying_messages;
+        notifying_messages.retain(|event_id| !ignored.notifying_messages.contains(event_id));
+        for event_id in remaining.notifying_messages {
+            if notifying_messages.len() < MAX_NOTIFYING_MESSAGES
+                && !notifying_messages.contains(&event_id)
+            {
+                notifying_messages.push(event_id);
+            }
+        }
 
         is_missing_events = is_unread;
     }
@@ -559,7 +593,9 @@ impl ReadReceiptsExt for ReadReceipts {
         user_id: &UserId,
         counted: &mut Counted,
     ) {
-        if marks_as_unread(event.raw(), user_id) {
+        let is_unread_message = marks_as_unread(event.raw(), user_id);
+
+        if is_unread_message {
             self.num_unread += 1;
         }
 
@@ -577,6 +613,13 @@ impl ReadReceiptsExt for ReadReceipts {
         let Some(actions) = event.push_actions() else {
             return;
         };
+
+        if is_unread_message
+            && still_notifies(actions)
+            && self.notifying_messages.len() < MAX_NOTIFYING_MESSAGES
+        {
+            self.notifying_messages.extend(event.event_id().map(ToOwned::to_owned));
+        }
 
         let has_notify = actions.iter().any(Action::should_notify);
         let has_mention = actions.iter().any(Action::is_highlight);
@@ -607,6 +650,7 @@ impl ReadReceiptsExt for ReadReceipts {
         self.num_notifications = 0;
         self.num_mentions = 0;
         self.mentions.clear();
+        self.notifying_messages.clear();
     }
 
     fn keep_unloaded(
@@ -628,6 +672,15 @@ impl ReadReceiptsExt for ReadReceipts {
                 self.mentions.push(event_id.clone());
             }
         }
+
+        for event_id in &prev.notifying_messages {
+            if self.notifying_messages.len() < MAX_NOTIFYING_MESSAGES
+                && linked_chunk.find_event(event_id).is_none()
+                && !self.has_seen_mentions_in(event_id)
+            {
+                self.notifying_messages.push(event_id.clone());
+            }
+        }
     }
 
     /// Try to find the event to which the receipt attaches to, and if found,
@@ -643,8 +696,13 @@ impl ReadReceiptsExt for ReadReceipts {
         events: impl Iterator<Item = &'a TimelineEvent>,
     ) -> bool {
         // Keep the previous counts, in case the receipt event isn't found.
-        let (num_unread, num_notifications, num_mentions, mentions) =
-            (self.num_unread, self.num_notifications, self.num_mentions, take(&mut self.mentions));
+        let (num_unread, num_notifications, num_mentions, mentions, notifying_messages) = (
+            self.num_unread,
+            self.num_notifications,
+            self.num_mentions,
+            take(&mut self.mentions),
+            take(&mut self.notifying_messages),
+        );
 
         self.reset();
 
@@ -669,6 +727,7 @@ impl ReadReceiptsExt for ReadReceipts {
         self.num_notifications = num_notifications;
         self.num_mentions = num_mentions;
         self.mentions = mentions;
+        self.notifying_messages = notifying_messages;
 
         false
     }
@@ -1258,6 +1317,271 @@ where
     true
 }
 
+/// List the unread mentions and notifying messages that aren't loaded.
+///
+/// [`compute_unread_counts`] only goes through the loaded events, so while the
+/// last read one isn't among those, we rely on what `prev_read_receipts` listed.
+/// This leaves out the events that were redacted since, or that the user has
+/// seen or read, e.g. if they only read a part of the room on another device.
+///
+/// `unloaded_events` are stored events to go through as well.
+pub(super) async fn list_unloaded_events(
+    user_id: &UserId,
+    linked_chunk: &EventLinkedChunk,
+    unloaded_events: &[TimelineEvent],
+    event_filter: &RoomReadReceiptEventFilter<'_>,
+    store: &EventCacheStoreLockGuard,
+    prev_read_receipts: &ReadReceipts,
+    read_receipts: &mut ReadReceipts,
+) -> Result<()> {
+    let ReadReceipts { mentions: prev_mentions, notifying_messages: prev_messages, .. } =
+        prev_read_receipts;
+
+    if prev_mentions.is_empty() && prev_messages.is_empty() && unloaded_events.is_empty() {
+        return Ok(());
+    }
+
+    let loaded_events = linked_chunk
+        .events()
+        .filter_map(|(_pos, event)| Some((event.event_id()?, event)))
+        .collect::<HashMap<_, _>>();
+
+    // All unread events are loaded if the last read one is.
+    if let Some(receipt) = &read_receipts.latest_active
+        && loaded_events.contains_key(&*receipt.event_id)
+    {
+        return Ok(());
+    }
+
+    let ReadReceipts {
+        mentions,
+        notifying_messages,
+        seen_mentions,
+        latest_active,
+        pending,
+        latest_pending,
+        ..
+    } = read_receipts;
+
+    // Start over with the loaded events, which are all newer.
+    mentions.retain(|event_id| loaded_events.contains_key(&**event_id));
+    notifying_messages.retain(|event_id| loaded_events.contains_key(&**event_id));
+
+    let prev_event_ids = prev_mentions
+        .iter()
+        .chain(prev_messages)
+        .map(|event_id| &**event_id)
+        .collect::<HashSet<_>>();
+    let mut unloaded_event_ids = prev_event_ids
+        .iter()
+        .copied()
+        .chain(unloaded_events.iter().filter_map(|event| event.event_id()))
+        .filter(|event_id| !loaded_events.contains_key(event_id))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+
+    // This gives the order of any stored event, even if it isn't loaded. The
+    // receipts whose events aren't loaded are still pending.
+    let receipt_event_ids = latest_active
+        .iter()
+        .map(|receipt| &receipt.event_id)
+        .chain(pending.iter())
+        .collect::<Vec<_>>();
+    let event_ids = unloaded_event_ids
+        .iter()
+        .copied()
+        .chain(receipt_event_ids.iter().map(|event_id| &***event_id))
+        .map(ToOwned::to_owned)
+        .collect();
+    let event_orders = store
+        .filter_duplicated_events(LinkedChunkId::Room(event_filter.room_id), event_ids)
+        .await?
+        .into_iter()
+        .filter_map(|(event_id, pos)| Some((event_id, linked_chunk.event_order(pos)?)))
+        .collect::<HashMap<_, _>>();
+    let last_read_order =
+        receipt_event_ids.iter().filter_map(|event_id| event_orders.get(*event_id)).max();
+
+    unloaded_event_ids.sort_by_key(|event_id| Reverse(event_orders.get(*event_id)));
+
+    // If the store doesn't have a receipt's event, we can only go by the time. The
+    // events that were listed before came after the latest active receipt.
+    let time_if_not_stored = |receipt: &Option<LatestReadReceipt>| {
+        receipt.as_ref().filter(|receipt| !event_orders.contains_key(&receipt.event_id))?.time
+    };
+    let read_until = time_if_not_stored(latest_pending);
+    let read_until_if_new = max(read_until, time_if_not_stored(latest_active));
+
+    // If the list was full, there may be other messages that are older than all of
+    // the listed ones, but newer than one that we find here.
+    let oldest_listed = (prev_messages.len() == MAX_NOTIFYING_MESSAGES)
+        .then(|| prev_messages.last())
+        .flatten()
+        .map(|event_id| (loaded_events.contains_key(&**event_id), event_orders.get(event_id)));
+    let is_newer_than_unlisted = |order| {
+        oldest_listed.is_none_or(|(is_loaded, oldest_order)| !is_loaded && order >= oldest_order)
+    };
+
+    // An event and its edits only count once.
+    let mut counted_mentions = mentions
+        .iter()
+        .filter_map(|event_id| counted_event_id(loaded_events.get(&**event_id)?))
+        .collect::<HashSet<_>>();
+
+    for event_id in unloaded_event_ids {
+        let order = event_orders.get(event_id);
+        let is_new = !prev_event_ids.contains(event_id);
+
+        let Some(event) = store.find_event(event_filter.room_id, event_id).await? else {
+            // The events are missing once the cache was cleared, but they're still unread,
+            // unless there's a newer receipt.
+            if !is_new
+                && latest_pending.is_none()
+                && !seen_mentions.iter().any(|seen| seen == event_id)
+            {
+                if prev_mentions.iter().any(|prev| prev == event_id)
+                    && counted_mentions.insert(event_id.to_owned())
+                {
+                    mentions.push(event_id.to_owned());
+                }
+                if prev_messages.iter().any(|prev| prev == event_id) {
+                    notifying_messages.push(event_id.to_owned());
+                }
+            }
+            continue;
+        };
+
+        // The store also has events that aren't in the timeline, like pinned ones.
+        let is_misplaced = is_new && order.is_none();
+        let read_until = if is_new { read_until_if_new } else { read_until };
+        let is_read = order.is_some() && order <= last_read_order
+            || read_until.is_some() && event.timestamp() <= read_until;
+
+        if is_misplaced
+            || is_read
+            || is_redacted(event.raw())
+            || has_seen_mentions(seen_mentions, &event)
+            || !event_filter.filter(&event)
+        {
+            continue;
+        }
+
+        if is_mention(&event)
+            && counted_event_id(&event).is_none_or(|event_id| counted_mentions.insert(event_id))
+        {
+            mentions.push(event_id.to_owned());
+        }
+        if marks_as_unread(event.raw(), user_id)
+            && event.push_actions().is_some_and(still_notifies)
+            && is_newer_than_unlisted(order)
+        {
+            notifying_messages.push(event_id.to_owned());
+        }
+    }
+
+    // The ones that didn't fit into the list may do so now.
+    if oldest_listed.is_some() && notifying_messages.len() < MAX_NOTIFYING_MESSAGES {
+        read_receipts.notifying_messages =
+            find_notifying_messages(user_id, event_filter, store, read_receipts, read_until_if_new)
+                .await?;
+    }
+
+    read_receipts.notifying_messages.truncate(MAX_NOTIFYING_MESSAGES);
+    read_receipts.num_mentions = read_receipts.mentions.len() as u64;
+
+    Ok(())
+}
+
+/// Go through the stored events of a room to find the unread messages for
+/// [`ReadReceipts::notifying_messages`], leaving out the ones that were sent
+/// until `read_until`.
+async fn find_notifying_messages(
+    user_id: &UserId,
+    event_filter: &RoomReadReceiptEventFilter<'_>,
+    store: &EventCacheStoreLockGuard,
+    read_receipts: &ReadReceipts,
+    read_until: Option<MilliSecondsSinceUnixEpoch>,
+) -> Result<Vec<OwnedEventId>> {
+    let mut found =
+        ReadReceipts { seen_mentions: read_receipts.seen_mentions.clone(), ..Default::default() };
+    let mut counted = Counted::default();
+    let mut unread_events = StoredUnreadEvents::new(event_filter.room_id, read_receipts);
+
+    while let Some(events) = unread_events.next_chunk(store).await? {
+        for event in events {
+            if event_filter.filter(&event)
+                && (read_until.is_none() || event.timestamp() > read_until)
+            {
+                found.process_event_once(&event, user_id, &mut counted);
+            }
+        }
+
+        if found.notifying_messages.len() == MAX_NOTIFYING_MESSAGES {
+            break;
+        }
+    }
+
+    Ok(found.notifying_messages)
+}
+
+/// Goes through the stored events of a room from the newest one back to the last
+/// read one.
+pub(super) struct StoredUnreadEvents<'a> {
+    room_id: &'a RoomId,
+    /// The events that the user's latest receipts are on.
+    receipt_event_ids: HashSet<OwnedEventId>,
+    /// The chunk that we went through last.
+    last_chunk: Option<ChunkIdentifier>,
+    is_done: bool,
+}
+
+impl<'a> StoredUnreadEvents<'a> {
+    pub fn new(room_id: &'a RoomId, read_receipts: &ReadReceipts) -> Self {
+        let receipt_event_ids = read_receipts
+            .latest_active
+            .iter()
+            .map(|receipt| receipt.event_id.clone())
+            .chain(read_receipts.pending.iter().cloned())
+            .collect();
+
+        Self { room_id, receipt_event_ids, last_chunk: None, is_done: false }
+    }
+
+    /// Get the next events, from the newest to the oldest one, or `None` if
+    /// there are no more.
+    pub async fn next_chunk(
+        &mut self,
+        store: &EventCacheStoreLockGuard,
+    ) -> Result<Option<Vec<TimelineEvent>>> {
+        if self.is_done {
+            return Ok(None);
+        }
+
+        let linked_chunk_id = LinkedChunkId::Room(self.room_id);
+        let chunk = match self.last_chunk {
+            Some(last_chunk) => store.load_previous_chunk(linked_chunk_id, last_chunk).await?,
+            None => store.load_last_chunk(linked_chunk_id).await?.0,
+        };
+        let Some(RawChunk { content, identifier, .. }) = chunk else { return Ok(None) };
+        self.last_chunk = Some(identifier);
+
+        let mut unread_events = match content {
+            ChunkContent::Items(events) => events,
+            ChunkContent::Gap(_) => vec![],
+        };
+        if let Some(index) = unread_events.iter().rposition(|event| {
+            event.event_id().is_some_and(|event_id| self.receipt_event_ids.contains(event_id))
+        }) {
+            unread_events.drain(..=index);
+            self.is_done = true;
+        }
+        unread_events.reverse();
+
+        Ok(Some(unread_events))
+    }
+}
+
 /// Is there a gap somewhere after the given event?
 fn has_gap_after(linked_chunk: &EventLinkedChunk, event_id: &EventId) -> bool {
     chunks_after(linked_chunk, event_id).any(|chunk| chunk.is_gap())
@@ -1517,7 +1841,10 @@ pub(super) async fn update_thread_mentions(
 /// although no read receipt covers them?
 ///
 /// See [`ReadReceipts::seen_mentions`].
-fn has_seen_mentions(seen_mentions: &RingBuffer<OwnedEventId>, event: &TimelineEvent) -> bool {
+pub(super) fn has_seen_mentions(
+    seen_mentions: &RingBuffer<OwnedEventId>,
+    event: &TimelineEvent,
+) -> bool {
     if seen_mentions.is_empty() {
         return false;
     }
@@ -1573,8 +1900,46 @@ fn is_mention(event: &TimelineEvent) -> bool {
         && !is_redacted(event.raw())
 }
 
+/// The tweak that marks a message whose push actions are outdated, since it
+/// wouldn't notify the user anymore by their current push rules.
+const OUTDATED_NOTIFICATION_TWEAK: &str = "org.matrix.rust_sdk.outdated_notification";
+
+fn is_outdated_notification_tweak(action: &Action) -> bool {
+    matches!(action, Action::SetTweak(tweak) if tweak.set_tweak() == OUTDATED_NOTIFICATION_TWEAK)
+}
+
+/// Does an event with these push actions notify the user, also by their current
+/// push rules (see [`set_still_notifies`])?
+pub(super) fn still_notifies(actions: &[Action]) -> bool {
+    actions.iter().any(Action::should_notify) && !actions.iter().any(is_outdated_notification_tweak)
+}
+
+/// Mark whether a message that notified the user when it came in still would by
+/// their current push rules.
+///
+/// The event keeps its push actions, so that it can notify them again if they
+/// change their push rules back.
+pub(super) fn set_still_notifies(event: &mut TimelineEvent, still_notifies: bool) {
+    let mut actions = event.push_actions().unwrap_or_default().to_vec();
+
+    actions.retain(|action| !is_outdated_notification_tweak(action));
+    if !still_notifies {
+        actions.extend(
+            Tweak::new(OUTDATED_NOTIFICATION_TWEAK.to_owned(), None).ok().map(Action::SetTweak),
+        );
+    }
+
+    event.set_push_actions(actions);
+}
+
+/// Is this a message that notified the user when it came in?
+pub(super) fn is_message_that_notified(event: &TimelineEvent, user_id: &UserId) -> bool {
+    event.push_actions().is_some_and(|actions| actions.iter().any(Action::should_notify))
+        && marks_as_unread(event.raw(), user_id)
+}
+
 /// Is the event worth marking a timeline as unread?
-fn marks_as_unread(event: &Raw<AnySyncTimelineEvent>, user_id: &UserId) -> bool {
+pub fn marks_as_unread(event: &Raw<AnySyncTimelineEvent>, user_id: &UserId) -> bool {
     // Parse the sender from the raw event.
     if event.get_field::<OwnedUserId>("sender").ok().flatten().as_deref() == Some(user_id) {
         tracing::trace!("not interesting because sent by the current user");

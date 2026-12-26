@@ -16,20 +16,28 @@ pub mod pagination;
 mod state;
 mod updates;
 
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    sync::Arc,
+};
 
 use eyeball::SharedObservable;
 use matrix_sdk_base::{
-    RoomInfoNotableUpdateReasons,
+    RoomInfoNotableUpdateReasons, ThreadingSupport,
+    cross_process_lock::MappedCrossProcessLockState,
     deserialized_responses::{AmbiguityChange, ThreadSummary},
     event_cache::Event,
-    read_receipts::LatestReadReceipt,
+    read_receipts::{LatestReadReceipt, MAX_NOTIFYING_MESSAGES},
     sync::Timeline,
 };
+use matrix_sdk_common::serde_helpers::extract_thread_root;
 use ruma::{
     EventId, OwnedEventId, OwnedMxcUri, OwnedRoomId, OwnedUserId, RoomId,
     events::{AnyRoomAccountDataEvent, relation::RelationType},
+    push::Action,
     serde::Raw,
+    uint,
 };
 use tokio::sync::{Notify, mpsc};
 use tracing::{instrument, trace, warn};
@@ -44,16 +52,19 @@ pub use self::{
 };
 use super::{
     super::{
-        EventsOrigin, Result,
+        EventCacheError, EventsOrigin, Result,
         states::{CacheStateLock, StateLockWriteGuard, selectors::RoomStateSelector},
     },
     TimelineVectorDiffs,
     event_linked_chunk::sort_positions_descending,
     pagination::SharedPaginationStatus,
-    read_receipts::MaybeReceiptEventContent,
+    read_receipts::{
+        MaybeReceiptEventContent, StoredUnreadEvents, has_seen_mentions, is_message_that_notified,
+        still_notifies,
+    },
     subscriber::{AutoShrinkMessage, Subscriber},
 };
-use crate::room::WeakRoom;
+use crate::room::{PushContext, WeakRoom};
 
 /// The outcome of [`RoomEventCache::rfind_map_event_until_gap_by`].
 #[derive(Debug)]
@@ -391,6 +402,81 @@ impl RoomEventCache {
         if is_list_missing && let Err(err) = self.update_read_receipts().await {
             warn!("Failed to recount the unread events: {err}");
         }
+    }
+
+    /// See [`EventCache::recheck_notifying_messages`].
+    ///
+    /// [`EventCache::recheck_notifying_messages`]: super::super::EventCache::recheck_notifying_messages
+    #[instrument(skip_all, fields(room_id = %self.room_id()))]
+    pub(in super::super) async fn recheck_notifying_messages(&self) -> crate::Result<()> {
+        let Some(room) = self.inner.weak_room.get() else { return Ok(()) };
+        let Some(mut push_condition_ctx) = room.push_condition_room_ctx().await? else {
+            return Ok(());
+        };
+
+        // The other person in a direct message room may have left since they wrote to
+        // the user, but it was one back then.
+        if push_condition_ctx.member_count == uint!(1) {
+            push_condition_ctx.member_count = uint!(2);
+        }
+
+        let client = room.client();
+        let push_context =
+            PushContext::new(push_condition_ctx, client.account().push_rules().await?);
+        let store = match client.event_cache_store().lock().await.map_err(EventCacheError::from)? {
+            MappedCrossProcessLockState::Clean(store)
+            | MappedCrossProcessLockState::Dirty(store) => store,
+        };
+
+        let own_user_id = self.own_user_id();
+        let with_threading_support =
+            matches!(client.base_client().threading_support, ThreadingSupport::Enabled { .. });
+        let read_receipts = room.read_receipts();
+        let mut unread_events = StoredUnreadEvents::new(self.room_id(), &read_receipts);
+        let mut notifying_messages = Vec::new();
+
+        // This can take a while in a room with many unread messages, so only lock the
+        // state, which is the same for all rooms, once there's something to change.
+        while let Some(events) = unread_events.next_chunk(&store).await? {
+            let mut still_notify = HashMap::new();
+
+            for event in events {
+                if !is_message_that_notified(&event, own_user_id)
+                    || with_threading_support && extract_thread_root(event.raw()).is_some()
+                {
+                    continue;
+                }
+
+                let actions = event.push_actions().unwrap_or_default();
+                let notified_before = still_notifies(actions);
+                // Mentions are listed separately, and they may depend on what the user's name
+                // was back then, for example.
+                let notifies_now = actions.iter().any(Action::is_highlight)
+                    || push_context.for_event(event.raw()).await.iter().any(Action::should_notify);
+
+                if notifies_now != notified_before
+                    && let Some(event_id) = event.event_id()
+                {
+                    still_notify.insert(event_id.to_owned(), notifies_now);
+                }
+                if notifies_now
+                    && notifying_messages.len() < MAX_NOTIFYING_MESSAGES
+                    && !has_seen_mentions(&read_receipts.seen_mentions, &event)
+                {
+                    notifying_messages.push(event);
+                }
+            }
+
+            if !still_notify.is_empty() {
+                self.inner.state.write().await?.set_still_notify(still_notify).await?;
+            }
+        }
+
+        // The current list lacks the messages that notify the user again, and older
+        // versions didn't save one yet.
+        self.inner.state.write().await?.update_read_receipts(None, &notifying_messages).await?;
+
+        Ok(())
     }
 
     /// Handle an update from a left room.

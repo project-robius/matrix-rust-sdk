@@ -245,6 +245,15 @@ impl Room {
             as u64
     }
 
+    /// Does the room have unread messages that notify the user (computed
+    /// client-side)?
+    ///
+    /// Unlike [`Self::num_unread_notifications`], this goes by the current push
+    /// rules, see [`ReadReceipts::notifying_messages`].
+    pub fn has_unread_notifying_messages(&self) -> bool {
+        !self.info.read().read_receipts.notifying_messages.is_empty()
+    }
+
     /// Get the detailed information about read receipts for the room.
     pub fn read_receipts(&self) -> ReadReceipts {
         self.info.read().read_receipts.clone()

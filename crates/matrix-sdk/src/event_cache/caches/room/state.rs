@@ -65,8 +65,8 @@ use super::{
         pagination::SharedPaginationStatus,
         read_receipts::{
             MaybeReceiptEventContent, RoomReadReceiptEventFilter, compute_unread_counts,
-            fully_read_event_id, paginate_for_read_receipt, update_thread_mentions,
-            update_thread_mentions_gap,
+            fully_read_event_id, list_unloaded_events, paginate_for_read_receipt,
+            set_still_notifies, update_thread_mentions, update_thread_mentions_gap,
         },
         subscriber::SubscribersHandle,
     },
@@ -822,8 +822,8 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
     /// Update read receipts for all events in the room, based on the current
     /// state of the in-memory linked chunk.
     ///
-    /// `unloaded_events` are stored events that just got decrypted, which may
-    /// mention the user in a thread.
+    /// `unloaded_events` are stored events that may notify the user or mention
+    /// them now, e.g. since they just got decrypted.
     pub async fn update_read_receipts(
         &mut self,
         receipt_event: Option<&ReceiptEventContent>,
@@ -837,8 +837,8 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         let prev_read_receipts = room.read_receipts().clone();
         let mut read_receipts = prev_read_receipts.clone();
 
-        // `update_thread_mentions` compares the order of events, including the
-        // ones that were just added.
+        // The functions below compare the order of events, including the ones that
+        // were just added.
         self.state.room_linked_chunk.order_tracker.flush_updates(false);
 
         let client = room.client();
@@ -859,6 +859,24 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             &mut read_receipts,
         )
         .await;
+
+        if let Err(error) = list_unloaded_events(
+            &self.state.own_user_id,
+            &self.state.room_linked_chunk,
+            unloaded_events,
+            &event_filter,
+            &self.store,
+            &prev_read_receipts,
+            &mut read_receipts,
+        )
+        .await
+        {
+            error!(
+                room_id = ?room.room_id(),
+                ?error,
+                "Failed to list the unread mentions and notifying messages that aren't loaded"
+            );
+        }
 
         if self.state.enabled_thread_support {
             needs_older_events |=
@@ -931,6 +949,49 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 
         self.state.checked_receipts.insert(event_id.to_owned(), is_available);
         self.update_read_receipts(None, &[]).await
+    }
+
+    /// Mark whether some messages still notify the user by their current push
+    /// rules, see [`set_still_notifies`].
+    ///
+    /// The unread counts have to be updated afterwards.
+    pub async fn set_still_notify(
+        &mut self,
+        mut still_notify: HashMap<OwnedEventId, bool>,
+    ) -> Result<(), EventCacheError> {
+        let loaded_events = self
+            .room_linked_chunk()
+            .events()
+            .filter_map(|(position, event)| {
+                let still_notifies = still_notify.remove(event.event_id()?)?;
+                Some((position, event.clone(), still_notifies))
+            })
+            .collect::<Vec<_>>();
+
+        for (position, mut event, still_notifies) in loaded_events {
+            set_still_notifies(&mut event, still_notifies);
+            self.state
+                .room_linked_chunk
+                .replace_event_at(position, event)
+                .expect("should have been a valid position of an item");
+        }
+        self.propagate_changes().await?;
+
+        // The others aren't loaded.
+        let mut unloaded_events = Vec::new();
+
+        for (event_id, still_notifies) in still_notify {
+            if let Some(mut event) = self.store.find_event(&self.state.room_id, &event_id).await? {
+                set_still_notifies(&mut event, still_notifies);
+                unloaded_events.push(event);
+            }
+        }
+        self.save_events(unloaded_events).await?;
+
+        // Observers don't show this, so they don't have to update these events.
+        let _ = self.state.room_linked_chunk.updates_as_vector_diffs();
+
+        Ok(())
     }
 
     /// Replaces a single event, be it saved in memory or in the store.
