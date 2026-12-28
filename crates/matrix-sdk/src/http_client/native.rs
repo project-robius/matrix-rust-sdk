@@ -13,9 +13,12 @@
 // limitations under the License.
 
 use std::{
-    fmt::Debug,
+    fmt::{self, Debug},
     mem,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -28,6 +31,8 @@ use reqwest::Certificate;
 use reqwest::tls;
 use ruma::api::{IncomingResponse, IncomingResponseExt as _, error::FromHttpResponseError};
 use tracing::{debug, info, warn};
+#[cfg(not(target_family = "wasm"))]
+use url::Url;
 
 use super::{
     DEFAULT_REQUEST_TIMEOUT, HttpClient, PROGRESS_GRANULARITY_BYTES, RequestObserver,
@@ -204,6 +209,31 @@ const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(not(target_family = "wasm"))]
+type ChooseProxy = dyn Fn(&Url) -> Option<Url> + Send + Sync;
+
+/// A function that chooses the proxy for each new connection, see
+/// [`ClientBuilder::custom_proxy()`][crate::ClientBuilder::custom_proxy].
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone)]
+pub struct CustomProxy(Arc<ChooseProxy>);
+
+#[cfg(not(target_family = "wasm"))]
+impl CustomProxy {
+    /// Create a `CustomProxy` from a function that returns the URL of the proxy
+    /// to use for the given URL, or `None` to connect directly.
+    pub fn new(choose_proxy: impl Fn(&Url) -> Option<Url> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(choose_proxy))
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Debug for CustomProxy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CustomProxy").finish_non_exhaustive()
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
 /// Settings used to build the underlying [`reqwest::Client`].
 #[derive(Clone, Debug)]
 pub struct HttpSettings {
@@ -211,6 +241,8 @@ pub struct HttpSettings {
     pub disable_ssl_verification: bool,
     /// URL of a proxy to route all requests through.
     pub proxy: Option<String>,
+    /// Chooses the proxy for each new connection, unless `proxy` is set.
+    pub custom_proxy: Option<CustomProxy>,
     /// User agent to send, defaults to `matrix-rust-sdk`.
     pub user_agent: Option<String>,
     /// Total timeout for a request. Overridden by the [`RequestConfig`] the
@@ -231,6 +263,7 @@ impl Default for HttpSettings {
         Self {
             disable_ssl_verification: false,
             proxy: None,
+            custom_proxy: None,
             user_agent: None,
             timeout: Some(DEFAULT_REQUEST_TIMEOUT),
             read_timeout: None,
@@ -291,6 +324,8 @@ impl HttpSettings {
         if let Some(p) = &self.proxy {
             info!(proxy_url = p, "Setting the proxy for the HTTP client");
             http_client = http_client.proxy(reqwest::Proxy::all(p.as_str())?);
+        } else if let Some(CustomProxy(choose_proxy)) = self.custom_proxy.clone() {
+            http_client = http_client.proxy(reqwest::Proxy::custom(move |url| choose_proxy(url)));
         }
 
         Ok(http_client.build()?)

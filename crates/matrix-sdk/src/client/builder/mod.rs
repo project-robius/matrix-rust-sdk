@@ -55,12 +55,14 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 use tokio::sync::OnceCell;
 use tracing::{Span, debug, field::debug, instrument, warn};
+#[cfg(not(target_family = "wasm"))]
+use url::Url;
 
 use super::{Client, ClientInner};
 #[cfg(feature = "e2e-encryption")]
 use crate::encryption::EncryptionSettings;
 #[cfg(not(target_family = "wasm"))]
-use crate::http_client::HttpSettings;
+use crate::http_client::{CustomProxy, HttpSettings};
 #[cfg(feature = "experimental-search")]
 use crate::search_index::SearchIndex;
 #[cfg(feature = "experimental-search")]
@@ -448,6 +450,40 @@ impl ClientBuilder {
         self
     }
 
+    /// Set a function that chooses the proxy for each new connection, e.g. to
+    /// follow the system's proxy settings, which can change at any time.
+    ///
+    /// The function gets a URL with the scheme, host, and port to connect to,
+    /// and returns the URL of the proxy, or `None` to connect directly. Nothing
+    /// else gets done on its thread until it returns.
+    ///
+    /// By default, the proxy comes from environment variables such as
+    /// `HTTPS_PROXY`. They are ignored with this. If [`proxy()`][Self::proxy]
+    /// is set, that proxy is used instead of this function.
+    ///
+    /// The `socks` feature is needed for SOCKS proxies.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use matrix_sdk::Client;
+    /// use url::Url;
+    ///
+    /// let proxy = Url::parse("http://proxy.example.org:8080")?;
+    /// let client_config = Client::builder().custom_proxy(move |url| {
+    ///     (url.host_str() != Some("matrix.internal")).then(|| proxy.clone())
+    /// });
+    /// # anyhow::Ok(())
+    /// ```
+    #[cfg(not(target_family = "wasm"))]
+    pub fn custom_proxy(
+        mut self,
+        choose_proxy: impl Fn(&Url) -> Option<Url> + Send + Sync + 'static,
+    ) -> Self {
+        self.http_settings().custom_proxy = Some(CustomProxy::new(choose_proxy));
+        self
+    }
+
     /// Disable SSL verification for the HTTP requests.
     #[cfg(not(target_family = "wasm"))]
     pub fn disable_ssl_verification(mut self) -> Self {
@@ -490,6 +526,7 @@ impl ClientBuilder {
     ///
     /// This method is mutually exclusive with
     /// [`proxy()`][ClientBuilder::proxy],
+    /// [`custom_proxy()`][ClientBuilder::custom_proxy],
     /// [`disable_ssl_verification`][ClientBuilder::disable_ssl_verification],
     /// [`add_root_certificates`][ClientBuilder::add_root_certificates],
     /// [`disable_built_in_root_certificates`][ClientBuilder::disable_built_in_root_certificates],

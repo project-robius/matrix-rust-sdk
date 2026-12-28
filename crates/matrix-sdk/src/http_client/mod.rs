@@ -47,7 +47,7 @@ mod native;
 mod wasm;
 
 #[cfg(not(target_family = "wasm"))]
-pub use native::HttpSettings;
+pub use native::{CustomProxy, HttpSettings};
 
 pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// The minimum granularity of transfer progress updates emitted via the

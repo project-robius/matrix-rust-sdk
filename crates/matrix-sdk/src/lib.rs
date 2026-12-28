@@ -24,7 +24,7 @@ pub use bytes;
 pub use eyeball::{SharedObservable, Subscriber};
 pub use http_client::HttpClient;
 #[cfg(not(target_family = "wasm"))]
-pub use http_client::HttpSettings;
+pub use http_client::{CustomProxy, HttpSettings};
 pub use matrix_sdk_base::{
     CallIntentConsensus, ComposerDraft, ComposerDraftType, DraftAttachment, DraftAttachmentContent,
     DraftThumbnail, EncryptionState, PredecessorRoom, QueueWedgeError, Room as BaseRoom,
