@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Not,
     sync::Arc,
 };
@@ -712,26 +712,29 @@ impl Caches {
         Ok(state.store.get_room_events(self.room.room_id(), None, None).await?)
     }
 
-    /// Get all encrypted events from all the event caches managed by this
-    /// [`Caches`].
+    /// Get all events that were encrypted with any of the given room keys from
+    /// all the event caches managed by this [`Caches`].
     ///
     /// The `event_type` represents the type of the event to filter by. The
-    /// `session_id` represents the unique ID of the room key that was used to
-    /// encrypt the event
+    /// `session_ids` represent the unique IDs of the room keys that were used
+    /// to encrypt the events.
     ///
     /// Events can be duplicated if present in different event caches.
     #[cfg(feature = "e2e-encryption")]
-    pub async fn all_events_of_type(
+    pub async fn all_events_by_sessions(
         &self,
         event_type: Option<&str>,
-        session_id: Option<&str>,
+        session_ids: &BTreeSet<String>,
     ) -> Result<impl Iterator<Item = Event>> {
         // All caches store their events in the store except one. Let's start by
         // looking inside the store.
         let mut events = {
             let state = self.internals.state.read().await?;
 
-            state.store.get_room_events(self.room.room_id(), event_type, session_id).await?
+            state
+                .store
+                .get_room_events_by_sessions(self.room.room_id(), event_type, session_ids)
+                .await?
         };
 
         // The only cache to not store its events is the event-focused cache.
@@ -745,8 +748,12 @@ impl Caches {
                         .events()
                         .await?
                         .into_iter()
-                        .filter(|event| event_type == event.kind.event_type().as_deref())
-                        .filter(|event| session_id == event.kind.session_id()),
+                        .filter(|event| {
+                            event_type.is_none() || event_type == event.kind.event_type().as_deref()
+                        })
+                        .filter(|event| {
+                            event.kind.session_id().is_some_and(|id| session_ids.contains(id))
+                        }),
                 );
             }
         }

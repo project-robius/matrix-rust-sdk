@@ -52,6 +52,13 @@
 //! to the event cache and attempts to decrypt any UTDs the event cache
 //! persists.
 //!
+//! Many events of many rooms can become decryptable at once, for example after
+//! the user entered their recovery key. That's why R2D2 first collects what
+//! there is to do in each room, and then goes through one room after the other.
+//! All events of a room are looked up, decrypted, and saved together, since a
+//! store may need to wait for the disk each time. The rooms that we received
+//! room keys for come first.
+//!
 //! In the graph below, the Timeline block is meant to be the `Timeline` from
 //! the `matrix-sdk-ui` crate, but it could be any other listener that
 //! subscribes to [`RedecryptorReport`] stream.
@@ -116,7 +123,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
-    mem,
+    future, mem,
     pin::pin,
     sync::{Arc, Weak},
 };
@@ -124,6 +131,7 @@ use std::{
 use as_variant::as_variant;
 use futures_core::Stream;
 use futures_util::{StreamExt, future::try_join_all};
+use indexmap::IndexMap;
 #[cfg(feature = "e2e-encryption")]
 use matrix_sdk_base::deserialized_responses::UnableToDecryptReason;
 #[cfg(doc)]
@@ -169,11 +177,11 @@ use super::{
 };
 use crate::{Client, Result, Room, encryption::backups::BackupState, room::PushContext};
 
-type SessionId<'a> = &'a str;
 type OwnedSessionId = String;
 
-type EventIdAndUtd = (OwnedEventId, Raw<AnySyncTimelineEvent>);
-type EventIdAndEvent = (OwnedEventId, DecryptedRoomEvent);
+/// How many UTDs of a room we attempt to redecrypt in one go. This limits how
+/// long a more important room has to wait for its turn.
+const MAX_UTDS_PER_TURN: usize = 500;
 
 #[derive(Clone)]
 pub(super) struct ResolvedUtd {
@@ -372,77 +380,43 @@ fn filter_timeline_event_to_decrypted(
 }
 
 impl EventCacheInner {
-    /// Retrieve a set of events that we weren't able to decrypt.
+    /// Retrieve the events of a room that were encrypted with any of the given
+    /// room keys.
+    ///
+    /// Events can be duplicated if present in different event caches.
     ///
     /// # Arguments
     ///
     /// - `room_id` - The ID of the room where the events were sent to.
-    /// - `session_id` - The unique ID of the room key that was used to encrypt
-    ///   the event.
-    async fn all_encrypted_events(
+    /// - `event_type` - The type of the events, or `None` for all types.
+    /// - `session_ids` - The unique IDs of the room keys that were used to
+    ///   encrypt the events.
+    /// - `include_all_in_memory` - Whether to return all events in the memory
+    ///   of the event cache as well, no matter their type and room key.
+    async fn events_to_retry(
         &self,
         room_id: &RoomId,
-        session_id: SessionId<'_>,
-    ) -> Result<Vec<EventIdAndUtd>, EventCacheError> {
-        let caches = self.all_caches_for_room(room_id).await?;
+        event_type: Option<&str>,
+        session_ids: &BTreeSet<OwnedSessionId>,
+        include_all_in_memory: bool,
+    ) -> Result<Vec<TimelineEvent>, EventCacheError> {
+        let mut events = Vec::new();
 
-        Ok(caches
-            .all_events_of_type(Some("m.room.encrypted"), Some(session_id))
-            .await?
-            .filter_map(filter_timeline_event_to_utd)
-            .collect())
-    }
-
-    /// Retrieve a set of events that we weren't able to decrypt from the memory
-    /// of the event cache.
-    async fn all_in_memory_encrypted_events(&self) -> BTreeMap<OwnedRoomId, Vec<EventIdAndUtd>> {
-        let mut utds = BTreeMap::new();
-
-        for (room_id, caches) in self.by_room.read().await.iter() {
-            let room_utds: Vec<_> = caches
-                .all_in_memory_events()
-                .await
-                .into_iter()
-                .flatten()
-                .filter_map(filter_timeline_event_to_utd)
-                .collect();
-
-            utds.insert(room_id.to_owned(), room_utds);
+        if session_ids.is_empty() && !include_all_in_memory {
+            return Ok(events);
         }
 
-        utds
-    }
-
-    async fn all_decrypted_events(
-        &self,
-        room_id: &RoomId,
-        session_id: SessionId<'_>,
-    ) -> Result<Vec<EventIdAndEvent>, EventCacheError> {
         let caches = self.all_caches_for_room(room_id).await?;
 
-        Ok(caches
-            .all_events_of_type(None, Some(session_id))
-            .await?
-            .filter_map(filter_timeline_event_to_decrypted)
-            .collect())
-    }
-
-    async fn all_in_memory_decrypted_events(&self) -> BTreeMap<OwnedRoomId, Vec<EventIdAndEvent>> {
-        let mut decrypted_events = BTreeMap::new();
-
-        for (room_id, caches) in self.by_room.read().await.iter() {
-            let room_utds: Vec<_> = caches
-                .all_in_memory_events()
-                .await
-                .into_iter()
-                .flatten()
-                .filter_map(filter_timeline_event_to_decrypted)
-                .collect();
-
-            decrypted_events.insert(room_id.to_owned(), room_utds);
+        if include_all_in_memory {
+            events.extend(caches.all_in_memory_events().await?);
         }
 
-        decrypted_events
+        if !session_ids.is_empty() {
+            events.extend(caches.all_events_by_sessions(event_type, session_ids).await?);
+        }
+
+        Ok(events)
     }
 
     /// Handle a chunk of events that we were previously unable to decrypt but
@@ -681,44 +655,50 @@ impl EventCacheInner {
         }
     }
 
-    /// Attempt to redecrypt events after a room key with the given session ID
-    /// has been received.
-    #[instrument(skip_all, fields(room_id, session_id))]
-    async fn retry_decryption(
-        &self,
-        room_id: &RoomId,
-        session_id: SessionId<'_>,
-    ) -> Result<(), EventCacheError> {
-        // Get all the relevant UTDs.
-        let events = self.all_encrypted_events(room_id, session_id).await?;
-        self.retry_decryption_for_events(room_id, events).await
-    }
+    /// Attempt to redecrypt the UTDs of a room, and to update the encryption
+    /// info of its other events.
+    ///
+    /// Returns whether everything has been done. If there are too many UTDs for
+    /// one go, `pending` keeps the rest.
+    #[instrument(skip(self, pending))]
+    async fn retry_room(&self, room_id: &RoomId, pending: &mut PendingRetries) -> bool {
+        let session_ids = mem::take(&mut pending.utd_session_ids);
+        let include_all_in_memory = mem::take(&mut pending.retry_in_memory_utds);
 
-    /// Attempt to redecrypt events that were persisted in the event cache.
-    #[instrument(skip_all, fields(updates.linked_chunk_id))]
-    async fn retry_decryption_for_event_cache_updates(
-        &self,
-        updates: RoomEventCacheLinkedChunkUpdate,
-    ) -> Result<(), EventCacheError> {
-        let room_id = updates.linked_chunk_id.room_id();
-        let events: Vec<_> = updates
-            .updates
-            .into_iter()
-            .flat_map(|updates| updates.into_items())
-            .filter_map(filter_timeline_event_to_utd)
-            .collect();
-
-        self.retry_decryption_for_events(room_id, events).await
-    }
-
-    async fn retry_decryption_for_in_memory_events(&self) {
-        let utds = self.all_in_memory_encrypted_events().await;
-
-        for (room_id, utds) in utds.into_iter() {
-            if let Err(e) = self.retry_decryption_for_events(&room_id, utds).await {
-                warn!(%room_id, "Failed to redecrypt in-memory events {e:?}");
+        match self
+            .events_to_retry(room_id, Some("m.room.encrypted"), &session_ids, include_all_in_memory)
+            .await
+        {
+            Ok(events) => {
+                pending.utds.extend(events.into_iter().filter_map(filter_timeline_event_to_utd));
             }
+            Err(e) => warn!("Unable to look up the UTDs {e:?}"),
         }
+
+        let rest = match pending.utds.keys().nth(MAX_UTDS_PER_TURN).cloned() {
+            Some(event_id) => pending.utds.split_off(&event_id),
+            None => BTreeMap::new(),
+        };
+        let utds = mem::replace(&mut pending.utds, rest);
+
+        if let Err(e) = self.retry_decryption_for_events(room_id, utds).await {
+            warn!("Error redecrypting {e:?}");
+        }
+
+        if !pending.utds.is_empty() {
+            return false;
+        }
+
+        let session_ids = mem::take(&mut pending.refresh_info_session_ids);
+        let include_all_in_memory = mem::take(&mut pending.refresh_in_memory_info);
+
+        if let Err(e) =
+            self.update_encryption_info(room_id, &session_ids, include_all_in_memory).await
+        {
+            warn!("Unable to update the encryption info {e:?}");
+        }
+
+        true
     }
 
     /// Attempt to redecrypt a chunk of UTDs.
@@ -726,7 +706,7 @@ impl EventCacheInner {
     async fn retry_decryption_for_events(
         &self,
         room_id: &RoomId,
-        events: Vec<EventIdAndUtd>,
+        events: BTreeMap<OwnedEventId, Raw<AnySyncTimelineEvent>>,
     ) -> Result<(), EventCacheError> {
         trace!("Retrying to decrypt");
 
@@ -777,7 +757,7 @@ impl EventCacheInner {
     async fn update_encryption_info_for_events(
         &self,
         room: &Room,
-        events: Vec<EventIdAndEvent>,
+        events: BTreeMap<OwnedEventId, DecryptedRoomEvent>,
     ) -> Result<(), EventCacheError> {
         // Let's attempt to update their encryption info.
         let mut updated_events = Vec::with_capacity(events.len());
@@ -812,11 +792,14 @@ impl EventCacheInner {
         self.on_resolved_utds(room.room_id(), updated_events).await
     }
 
-    #[instrument(skip_all, fields(room_id, session_id))]
+    /// Attempt to update the encryption info of the events that were encrypted
+    /// with any of the given room keys, and of all the ones in memory if
+    /// `include_all_in_memory` is set.
     async fn update_encryption_info(
         &self,
         room_id: &RoomId,
-        session_id: SessionId<'_>,
+        session_ids: &BTreeSet<OwnedSessionId>,
+        include_all_in_memory: bool,
     ) -> Result<(), EventCacheError> {
         trace!("Updating encryption info");
 
@@ -829,7 +812,12 @@ impl EventCacheInner {
         };
 
         // Get all the relevant events.
-        let events = self.all_decrypted_events(room_id, session_id).await?;
+        let events: BTreeMap<_, _> = self
+            .events_to_retry(room_id, None, session_ids, include_all_in_memory)
+            .await?
+            .into_iter()
+            .filter_map(filter_timeline_event_to_decrypted)
+            .collect();
 
         if events.is_empty() {
             trace!("No relevant events found.");
@@ -838,37 +826,6 @@ impl EventCacheInner {
 
         // Let's attempt to update their encryption info.
         self.update_encryption_info_for_events(&room, events).await
-    }
-
-    async fn retry_update_encryption_info_for_in_memory_events(&self) {
-        let decrypted_events = self.all_in_memory_decrypted_events().await;
-
-        for (room_id, events) in decrypted_events.into_iter() {
-            let Some(room) = self.client().ok().and_then(|c| c.get_room(&room_id)) else {
-                continue;
-            };
-
-            if let Err(e) = self.update_encryption_info_for_events(&room, events).await {
-                warn!(
-                    %room_id,
-                    "Failed to replace the encryption info for in-memory events {e:?}"
-                );
-            }
-        }
-    }
-
-    /// Retry to decrypt and update the encryption info of all the events
-    /// contained in the memory part of the event cache.
-    ///
-    /// This list of events will map one-to-one to the events components
-    /// subscribed to the event cache are have received and are keeping cached.
-    ///
-    /// If components subscribed to the event cache are doing additional
-    /// caching, they'll need to listen to [`RedecryptorReport`]s and explicitly
-    /// request redecryption attempts using [`EventCache::request_decryption`].
-    async fn retry_in_memory_events(&self) {
-        self.retry_decryption_for_in_memory_events().await;
-        self.retry_update_encryption_info_for_in_memory_events().await;
     }
 }
 
@@ -1000,11 +957,6 @@ impl RoomKeyCollator {
     #[cfg(test)]
     const CAPACITY: usize = 100;
 
-    /// An iterator over all collated room keys in arrival order.
-    pub fn room_keys_iter(&self) -> impl Iterator<Item = &RoomKeyInfo> {
-        self.room_keys.iter()
-    }
-
     /// Append `key` to the collator state so the main task can process it
     /// later without giving the OlmMachine's room key withheld info stream to
     /// exceed its internal capacity.
@@ -1015,11 +967,6 @@ impl RoomKeyCollator {
             self.lagged = true;
         }
         self.room_keys.push_back(key);
-    }
-
-    /// An iterator over all collated withheld info in arrival order.
-    pub fn withheld_iter(&self) -> impl Iterator<Item = &RoomKeyWithheldInfo> {
-        self.withheld.iter()
     }
 
     /// Append `info` to the collator state so the main task can process it
@@ -1037,15 +984,50 @@ impl RoomKeyCollator {
     }
 }
 
+/// What there is left to do in a room.
+#[derive(Default)]
+struct PendingRetries {
+    /// UTDs that the event cache persisted.
+    utds: BTreeMap<OwnedEventId, Raw<AnySyncTimelineEvent>>,
+    /// The room keys whose UTDs should be redecrypted.
+    utd_session_ids: BTreeSet<OwnedSessionId>,
+    /// The room keys whose decrypted events might need to have their
+    /// [`EncryptionInfo`] refreshed.
+    refresh_info_session_ids: BTreeSet<OwnedSessionId>,
+    /// Whether to redecrypt all the UTDs in the memory of the event cache.
+    retry_in_memory_utds: bool,
+    /// Whether to refresh the [`EncryptionInfo`] of all the decrypted events in
+    /// the memory of the event cache.
+    refresh_in_memory_info: bool,
+}
+
+/// The rooms that have something left to do, in the order in which it came in.
+type RetryQueue = IndexMap<OwnedRoomId, PendingRetries>;
+
+/// Retry to decrypt and update the encryption info of all the events contained
+/// in the memory part of the event cache, and let our listeners know.
+///
+/// This list of events will map one-to-one to the events components subscribed
+/// to the event cache are have received and are keeping cached.
+///
+/// If components subscribed to the event cache are doing additional caching,
+/// they'll need to listen to [`RedecryptorReport`]s and explicitly request
+/// redecryption attempts using [`EventCache::request_decryption`].
 async fn send_report_and_retry_memory_events(
     cache: &Weak<EventCacheInner>,
+    queue: &mut RetryQueue,
     report: RedecryptorReport,
 ) -> Result<(), ()> {
     let Some(cache) = cache.upgrade() else {
         return Err(());
     };
 
-    cache.retry_in_memory_events().await;
+    for room_id in cache.by_room.read().await.keys() {
+        let pending = queue.entry(room_id.clone()).or_default();
+        pending.retry_in_memory_utds = true;
+        pending.refresh_in_memory_info = true;
+    }
+
     let _ = cache.redecryption_channels.utd_reporter.send(report);
 
     Ok(())
@@ -1164,36 +1146,23 @@ impl Redecryptor {
         let mut events_stream = pin!(events_stream);
         let mut backup_state_stream = pin!(backup_state_stream);
 
+        let mut queue = RetryQueue::new();
+
         loop {
             tokio::select! {
+                // Collect everything that came in before it's the next room's
+                // turn, so that we do as much as possible in one go.
+                biased;
+
                 // An explicit request, presumably from the timeline, has been
                 // received to decrypt events that were encrypted with a certain
                 // room key.
                 Some(request) = decryption_request_stream.next() => {
-                        let Some(cache) = cache.upgrade() else {
-                            // The event cache has gone away - we assume this
-                            // is during shutdown, so we should tear
-                            // ourselves down too.
-                            break;
-                        };
+                    trace!(?request, "Received a redecryption request");
 
-                        trace!(?request, "Received a redecryption request");
-
-                        for session_id in request.utd_session_ids {
-                            let _ = cache
-                                .retry_decryption(&request.room_id, &session_id)
-                                .await
-                                .inspect_err(|e| warn!("Error redecrypting after an explicit request was received {e:?}"));
-                        }
-
-                        for session_id in request.refresh_info_session_ids {
-                            let _ = cache.update_encryption_info(&request.room_id, &session_id).await.inspect_err(|e|
-                                warn!(
-                                    room_id = %request.room_id,
-                                    session_id = session_id,
-                                    "Unable to update the encryption info {e:?}",
-                            ));
-                        }
+                    let pending = queue.entry(request.room_id).or_default();
+                    pending.utd_session_ids.extend(request.utd_session_ids);
+                    pending.refresh_info_session_ids.extend(request.refresh_info_session_ids);
                 }
 
                 // The room key collation task has notified us we have room
@@ -1215,7 +1184,7 @@ impl Redecryptor {
                         // crate. The timeline might attempt to redecrypt all
                         // UTDs it is showing to the user.
                         warn!("The room key stream lagged, reporting the lag to our listeners");
-                        if send_report_and_retry_memory_events(&cache, RedecryptorReport::Lagging).await.is_err() {
+                        if send_report_and_retry_memory_events(&cache, &mut queue, RedecryptorReport::Lagging).await.is_err() {
                             // Sending the report failed - something is bad
                             // so bail out entirely.
                             break;
@@ -1225,44 +1194,17 @@ impl Redecryptor {
                     // Alright, some room keys were received and persisted in
                     // our store, let's attempt to redecrypt events that were
                     // encrypted using these room keys.
-                    let Some(cache) = cache.upgrade() else {
-                        // Event cache is gone -  presume we are in shutdown.
-                        break;
-                    };
-
-                    if !collator.room_keys.is_empty() {
-                        trace!(?collator.room_keys, "Received new room keys");
-
-                        for key in collator.room_keys_iter() {
-                            let _ = cache
-                                .retry_decryption(&key.room_id, &key.session_id)
-                                .await
-                                .inspect_err(|e| warn!("Error redecrypting {e:?}"));
-                        }
-
-                        for key in collator.room_keys_iter() {
-                            let _ = cache.update_encryption_info(&key.room_id, &key.session_id).await.inspect_err(|e|
-                                warn!(
-                                    room_id = %key.room_id,
-                                    session_id = key.session_id,
-                                    "Unable to update the encryption info {e:?}",
-                                ));
-                            }
+                    for RoomKeyInfo { room_id, session_id, .. } in collator.room_keys {
+                        let pending = queue.entry(room_id).or_default();
+                        pending.utd_session_ids.insert(session_id.clone());
+                        pending.refresh_info_session_ids.insert(session_id);
                     }
 
-                    if !collator.withheld.is_empty() {
-                        trace!(?collator.withheld, "Received new withheld infos");
-
-                        for RoomKeyWithheldInfo { room_id, session_id, .. } in collator.withheld_iter() {
-                            let _ = cache.update_encryption_info(room_id, session_id).await.inspect_err(|e|
-                                warn!(
-                                    room_id = %room_id,
-                                    session_id = session_id,
-                                    "Unable to update the encryption info {e:?}",
-                                ));
-                        }
+                    for RoomKeyWithheldInfo { room_id, session_id, .. } in collator.withheld {
+                        queue.entry(room_id).or_default().refresh_info_session_ids.insert(session_id);
                     }
-                },
+                }
+
                 // Events that the event cache handled. If the event cache
                 // received any UTDs, let's attempt to redecrypt them in case
                 // the room key was received before the event cache was able to
@@ -1270,21 +1212,20 @@ impl Redecryptor {
                 Some(event_updates) = events_stream.next() => {
                     match event_updates {
                         Ok(updates) => {
-                            let Some(cache) = cache.upgrade() else {
-                                break;
-                            };
+                            let utds: Vec<_> = updates
+                                .updates
+                                .into_iter()
+                                .flat_map(|updates| updates.into_items())
+                                .filter_map(filter_timeline_event_to_utd)
+                                .collect();
 
-                            let linked_chunk_id = updates.linked_chunk_id.to_owned();
-
-                            let _ = cache.retry_decryption_for_event_cache_updates(updates).await.inspect_err(|e|
-                                warn!(
-                                    %linked_chunk_id,
-                                    "Unable to handle UTDs from event cache updates {e:?}",
-                                )
-                            );
+                            if !utds.is_empty() {
+                                let room_id = updates.linked_chunk_id.room_id().to_owned();
+                                queue.entry(room_id).or_default().utds.extend(utds);
+                            }
                         }
                         Err(_) => {
-                            if send_report_and_retry_memory_events(&cache, RedecryptorReport::Lagging).await.is_err() {
+                            if send_report_and_retry_memory_events(&cache, &mut queue, RedecryptorReport::Lagging).await.is_err() {
                                 break;
                             }
                         }
@@ -1311,17 +1252,38 @@ impl Redecryptor {
                                     // downloaded on-demand, let's try to
                                     // decrypt all the events we have cached
                                     // in-memory.
-                                    if send_report_and_retry_memory_events(&cache, RedecryptorReport::BackupAvailable).await.is_err() {
+                                    if send_report_and_retry_memory_events(&cache, &mut queue, RedecryptorReport::BackupAvailable).await.is_err() {
                                         break;
                                     }
                                 }
                             }
                         }
                         Err(_) => {
-                            if send_report_and_retry_memory_events(&cache, RedecryptorReport::Lagging).await.is_err() {
+                            if send_report_and_retry_memory_events(&cache, &mut queue, RedecryptorReport::Lagging).await.is_err() {
                                 break;
                             }
                         }
+                    }
+                }
+
+                // Nothing else came in, so it's the next room's turn.
+                () = future::ready(()), if !queue.is_empty() => {
+                    let Some(cache) = cache.upgrade() else {
+                        // The event cache has gone away - we assume this
+                        // is during shutdown, so we should tear
+                        // ourselves down too.
+                        break;
+                    };
+
+                    let index = queue
+                        .values()
+                        .position(|pending| !pending.utd_session_ids.is_empty())
+                        .unwrap_or_default();
+
+                    if let Some((room_id, pending)) = queue.get_index_mut(index)
+                        && cache.retry_room(room_id, pending).await
+                    {
+                        queue.shift_remove_index(index);
                     }
                 }
                 else => break,

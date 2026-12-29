@@ -15,7 +15,7 @@
 //! An SQLite-based backend for the [`EventCacheStore`].
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fmt,
     iter::once,
     ops::{Deref, Not},
@@ -1965,35 +1965,109 @@ impl EventCacheStore for SqliteEventCacheStore {
             .await
     }
 
-    #[instrument(skip(self, event))]
-    async fn save_event(&self, room_id: &RoomId, event: Event) -> Result<(), Self::Error> {
+    #[instrument(skip(self, session_ids))]
+    async fn get_room_events_by_sessions(
+        &self,
+        room_id: &RoomId,
+        event_type: Option<&str>,
+        session_ids: &BTreeSet<String>,
+    ) -> Result<Vec<Event>, Self::Error> {
         let _timer = timer!("method");
 
-        let Some(event_id) = event.event_id() else {
-            error!("Trying to save an event with no ID");
-            return Ok(());
-        };
+        // The `host_parameters` call below would panic without any.
+        if session_ids.is_empty() {
+            return Ok(Vec::new());
+        }
 
-        let Some(event_type) = event.kind.event_type() else {
-            error!(%event_id, "Trying to save an event with no event type");
-            return Ok(());
-        };
-
-        let hashed_event_type = self.encryption.encode_key(keys::EVENTS, event_type);
-        let hashed_session_id =
-            event.kind.session_id().map(|s| self.encryption.encode_key(keys::EVENTS, s));
+        let encryption = self.encryption.clone();
 
         let hashed_room_id = self.encryption.encode_room_id(keys::EVENTS, room_id);
-        let hashed_event_id = self.encryption.encode_event_id(keys::EVENTS, event_id);
-        let encoded_event = self.encryption.encode_event(&event)?;
+        let hashed_event_type = event_type.map(|e| self.encryption.encode_key(keys::EVENTS, e));
+        let hashed_session_ids =
+            session_ids.iter().map(|s| self.encryption.encode_key(keys::EVENTS, s)).collect();
 
+        self.read()
+            .await?
+            .chunk_large_query_over(hashed_session_ids, None, move |txn, hashed_session_ids| {
+                let query = format!(
+                    "SELECT content FROM events \
+                    WHERE room_id = ? {} AND session_id IN ({})",
+                    if hashed_event_type.is_some() { "AND event_type = ?" } else { "" },
+                    hashed_session_ids.host_parameters(),
+                );
+                let parameters = params_from_iter(
+                    once(&hashed_room_id)
+                        .chain(&hashed_event_type)
+                        .chain(hashed_session_ids.iter()),
+                );
+
+                let encoded_events = txn
+                    .prepare(&query)?
+                    .query_map(parameters, |row| row.get::<_, Vec<u8>>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+
+                // One broken event shouldn't keep callers from getting all the others.
+                Ok(encoded_events
+                    .iter()
+                    .filter_map(|encoded_event| {
+                        encryption
+                            .decode_event(encoded_event)
+                            .inspect_err(|error| error!(%error, "Failed to decode an event"))
+                            .ok()
+                    })
+                    .collect())
+            })
+            .await
+    }
+
+    async fn save_event(&self, room_id: &RoomId, event: Event) -> Result<(), Self::Error> {
+        self.save_events(room_id, vec![event]).await
+    }
+
+    #[instrument(skip(self, events))]
+    async fn save_events(&self, room_id: &RoomId, events: Vec<Event>) -> Result<(), Self::Error> {
+        let _timer = timer!("method");
+
+        let hashed_room_id = self.encryption.encode_room_id(keys::EVENTS, room_id);
+        let mut rows = Vec::with_capacity(events.len());
+
+        for event in events {
+            let Some(event_id) = event.event_id() else {
+                error!("Trying to save an event with no ID");
+                continue;
+            };
+
+            let Some(event_type) = event.kind.event_type() else {
+                error!(%event_id, "Trying to save an event with no event type");
+                continue;
+            };
+
+            rows.push((
+                self.encryption.encode_event_id(keys::EVENTS, event_id),
+                self.encryption.encode_key(keys::EVENTS, event_type),
+                event.kind.session_id().map(|s| self.encryption.encode_key(keys::EVENTS, s)),
+                event.timestamp.map(|ts| u64::from(ts.get())),
+                self.encryption.encode_event(&event)?,
+            ));
+        }
+
+        if rows.is_empty() {
+            return Ok(());
+        }
+
+        // Each transaction waits until the disk has everything, so all events
+        // go into a single one.
         self.write()
             .await?
             .with_immediate_transaction(move |txn| -> Result<_> {
-                let timestamp = event.timestamp.map(|ts| u64::from(ts.get()));
-                txn.execute(
+                let mut statement = txn.prepare(
                     "INSERT OR REPLACE INTO events(room_id, event_id, event_type, session_id, content, relates_to, rel_type, timestamp, state_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
+                )?;
+
+                for (hashed_event_id, hashed_event_type, hashed_session_id, timestamp, encoded_event) in
+                    rows
+                {
+                    statement.execute((
                         &hashed_room_id,
                         hashed_event_id,
                         hashed_event_type,
@@ -2003,8 +2077,8 @@ impl EventCacheStore for SqliteEventCacheStore {
                         encoded_event.rel_type,
                         timestamp,
                         encoded_event.state_key,
-                    )
-                )?;
+                    ))?;
+                }
 
                 Ok(())
             })

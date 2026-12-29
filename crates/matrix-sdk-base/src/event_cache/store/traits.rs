@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{fmt, sync::Arc};
+use std::{collections::BTreeSet, fmt, sync::Arc};
 
 use async_trait::async_trait;
 use matrix_sdk_common::{
@@ -220,6 +220,27 @@ pub trait EventCacheStore: AsyncTraitDeps {
         session_id: Option<&str>,
     ) -> Result<Vec<Event>, Self::Error>;
 
+    /// Get all events in this room that were encrypted with any of the given
+    /// room keys.
+    ///
+    /// This returns the same events as calling [`Self::get_room_events`] for
+    /// each of the `session_ids`. Stores should override it if they can look
+    /// all of them up at once.
+    async fn get_room_events_by_sessions(
+        &self,
+        room_id: &RoomId,
+        event_type: Option<&str>,
+        session_ids: &BTreeSet<String>,
+    ) -> Result<Vec<Event>, Self::Error> {
+        let mut events = Vec::new();
+
+        for session_id in session_ids {
+            events.extend(self.get_room_events(room_id, event_type, Some(session_id)).await?);
+        }
+
+        Ok(events)
+    }
+
     /// Save an event, that might or might not be part of an existing linked
     /// chunk.
     ///
@@ -229,6 +250,18 @@ pub trait EventCacheStore: AsyncTraitDeps {
     /// If the event was already stored with the same id, it must be replaced,
     /// without causing an error.
     async fn save_event(&self, room_id: &RoomId, event: Event) -> Result<(), Self::Error>;
+
+    /// Save several events of a room, like [`Self::save_event`] does for a
+    /// single one.
+    ///
+    /// Stores should override it if they can save all of them at once.
+    async fn save_events(&self, room_id: &RoomId, events: Vec<Event>) -> Result<(), Self::Error> {
+        for event in events {
+            self.save_event(room_id, event).await?;
+        }
+
+        Ok(())
+    }
 
     /// Close the store, releasing all held resources (database connections,
     /// file descriptors, file locks).
@@ -396,8 +429,24 @@ impl<T: EventCacheStore> EventCacheStore for EraseEventCacheStoreError<T> {
         self.0.get_room_events(room_id, event_type, session_id).await.map_err(Into::into)
     }
 
+    async fn get_room_events_by_sessions(
+        &self,
+        room_id: &RoomId,
+        event_type: Option<&str>,
+        session_ids: &BTreeSet<String>,
+    ) -> Result<Vec<Event>, Self::Error> {
+        self.0
+            .get_room_events_by_sessions(room_id, event_type, session_ids)
+            .await
+            .map_err(Into::into)
+    }
+
     async fn save_event(&self, room_id: &RoomId, event: Event) -> Result<(), Self::Error> {
         self.0.save_event(room_id, event).await.map_err(Into::into)
+    }
+
+    async fn save_events(&self, room_id: &RoomId, events: Vec<Event>) -> Result<(), Self::Error> {
+        self.0.save_events(room_id, events).await.map_err(Into::into)
     }
 
     async fn close(&self) -> Result<(), Self::Error> {
