@@ -59,7 +59,8 @@ use matrix_sdk_base::{
 };
 use matrix_sdk_common::{executor::spawn, locks::Mutex as StdMutex};
 use ruma::{
-    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, TransactionId, UserId,
+    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedRoomId, OwnedUserId, TransactionId,
+    UserId,
     api::{
         client::{
             keys::{get_keys, upload_keys, upload_signing_keys},
@@ -88,7 +89,7 @@ use ruma::{
 };
 use serde::{Deserialize, de::Error as _};
 use tasks::BundleReceiverTask;
-use tokio::sync::{Mutex, RwLockReadGuard};
+use tokio::sync::{Mutex, RwLockReadGuard, watch};
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tracing::{Instrument, Span, debug, error, instrument, warn};
 use url::Url;
@@ -216,6 +217,10 @@ pub(crate) struct EncryptionData {
     /// All state related to secret storage recovery.
     pub recovery_state: SharedObservable<RecoveryState>,
 
+    /// The rooms whose events should be decrypted first, see
+    /// [`Encryption::prioritize_rooms()`].
+    pub prioritized_rooms: watch::Sender<Vec<OwnedRoomId>>,
+
     /// State for the dehydrated-devices manager (event channel, scheduled
     /// rotation task).
     #[cfg(feature = "unstable-msc3814")]
@@ -230,6 +235,7 @@ impl EncryptionData {
             tasks: StdMutex::new(Default::default()),
             backup_state: Default::default(),
             recovery_state: Default::default(),
+            prioritized_rooms: Default::default(),
             #[cfg(feature = "unstable-msc3814")]
             dehydrated_devices_state: Default::default(),
         }
@@ -2038,6 +2044,23 @@ impl Encryption {
     /// Get the secret storage manager of the client.
     pub fn secret_storage(&self) -> SecretStorage {
         SecretStorage { client: self.client.to_owned() }
+    }
+
+    /// Decrypt the events of these rooms, in this order, before the ones of
+    /// other rooms.
+    ///
+    /// Events of many rooms can become decryptable at once, for example after
+    /// the user entered their recovery key, and it can take a while to get to
+    /// all of them. Call this with the rooms that the user is looking at
+    /// whenever they change, so that the user doesn't have to wait for all the
+    /// other rooms.
+    pub fn prioritize_rooms(&self, room_ids: Vec<OwnedRoomId>) {
+        self.client.inner.e2ee.prioritized_rooms.send_replace(room_ids);
+    }
+
+    /// Get the rooms that were last passed to [`Self::prioritize_rooms()`].
+    pub fn prioritized_rooms(&self) -> Vec<OwnedRoomId> {
+        self.client.inner.e2ee.prioritized_rooms.borrow().clone()
     }
 
     /// Get the backups manager of the client.

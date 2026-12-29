@@ -26,7 +26,7 @@ use matrix_sdk_common::failures_cache::FailuresCache;
 use ruma::events::room::encrypted::{EncryptedEventScheme, OriginalSyncRoomEncryptedEvent};
 #[cfg(feature = "experimental-encrypted-state-events")]
 use ruma::serde::JsonCastable;
-use ruma::{OwnedEventId, OwnedRoomId, serde::Raw};
+use ruma::{OwnedEventId, OwnedRoomId, RoomId, serde::Raw};
 use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, info, instrument, trace, warn};
 
@@ -237,6 +237,32 @@ impl BackupDownloadTask {
         }
     }
 
+    /// Wait until single room keys may be downloaded for the given room.
+    ///
+    /// See [`Backups::pause_single_downloads()`].
+    ///
+    /// [`Backups::pause_single_downloads()`]: super::backups::Backups::pause_single_downloads
+    async fn wait_while_paused(state: &Mutex<BackupDownloadTaskListenerState>, room_id: &RoomId) {
+        // Don't hold on to the `Client` while waiting.
+        let (mut pauses, mut prioritized_rooms) = {
+            let Some(client) = state.lock().await.client.get() else {
+                return;
+            };
+            let e2ee = &client.inner.e2ee;
+
+            (
+                e2ee.backup_state.single_downloads_pauses.subscribe(),
+                e2ee.prioritized_rooms.subscribe(),
+            )
+        };
+
+        // These only fail if the client was dropped.
+        tokio::select! {
+            _ = pauses.wait_for(|count| *count == 0) => {}
+            _ = prioritized_rooms.wait_for(|rooms| rooms.iter().any(|room| room == room_id)) => {}
+        }
+    }
+
     /// Handle a request to download a room key for a given event.
     ///
     /// Sleeps for a while to see if the key turns up; then checks if we still
@@ -248,6 +274,8 @@ impl BackupDownloadTask {
         // Wait a bit, perhaps the room key will arrive in the meantime.
         #[cfg(not(test))]
         crate::sleep::sleep(Duration::from_millis(Self::DOWNLOAD_DELAY_MILLIS)).await;
+
+        Self::wait_while_paused(&state, &download_request.room_id).await;
 
         // Now take the lock, and check that we still want to do a download. If
         // we do, keep hold of a strong reference to the `Client`.

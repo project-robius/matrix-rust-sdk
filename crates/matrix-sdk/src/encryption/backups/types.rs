@@ -18,7 +18,7 @@ use std::{
 };
 
 use matrix_sdk_base::crypto::{RoomKeyImportResult, store::types::RoomKeyCounts};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::utils::ChannelObservable;
 #[cfg(doc)]
@@ -60,6 +60,9 @@ pub(crate) struct BackupClientState {
     /// otherwise. This value is not always up-to-date: if the backup status on
     /// the server was changed by some other client, we will have a old value.
     pub(super) backup_exists_on_server: RwLock<Option<bool>>,
+
+    /// How many [`SingleDownloadsPause`]s there are right now.
+    pub(crate) single_downloads_pauses: watch::Sender<usize>,
 }
 
 impl BackupClientState {
@@ -84,6 +87,28 @@ impl BackupClientState {
     }
 }
 
+/// A guard that pauses the automatic downloads of single room keys.
+///
+/// Created by [`Backups::pause_single_downloads()`].
+#[derive(Debug)]
+#[must_use = "the downloads continue once this is dropped"]
+pub struct SingleDownloadsPause {
+    pauses: watch::Sender<usize>,
+}
+
+impl SingleDownloadsPause {
+    pub(super) fn new(pauses: watch::Sender<usize>) -> Self {
+        pauses.send_modify(|count| *count += 1);
+        Self { pauses }
+    }
+}
+
+impl Drop for SingleDownloadsPause {
+    fn drop(&mut self) {
+        self.pauses.send_modify(|count| *count -= 1);
+    }
+}
+
 const DEFAULT_BACKUP_UPLOAD_DELAY: Duration = Duration::from_millis(100);
 
 impl Default for BackupClientState {
@@ -94,6 +119,7 @@ impl Default for BackupClientState {
             global_state: Default::default(),
             room_keys_broadcaster: broadcast::Sender::new(100),
             backup_exists_on_server: RwLock::new(None),
+            single_downloads_pauses: Default::default(),
         }
     }
 }
