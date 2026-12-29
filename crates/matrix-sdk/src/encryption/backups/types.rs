@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-use matrix_sdk_base::crypto::{RoomKeyImportResult, store::types::RoomKeyCounts};
+use matrix_sdk_base::crypto::{OlmMachine, RoomKeyImportResult, store::types::RoomKeyCounts};
 use tokio::sync::{broadcast, watch};
 
 use crate::utils::ChannelObservable;
@@ -94,18 +94,35 @@ impl BackupClientState {
 #[must_use = "the downloads continue once this is dropped"]
 pub struct SingleDownloadsPause {
     pauses: watch::Sender<usize>,
+    olm_machine: Option<OlmMachine>,
 }
 
 impl SingleDownloadsPause {
-    pub(super) fn new(pauses: watch::Sender<usize>) -> Self {
-        pauses.send_modify(|count| *count += 1);
-        Self { pauses }
+    pub(super) fn new(pauses: watch::Sender<usize>, olm_machine: Option<OlmMachine>) -> Self {
+        let pause = Self { pauses, olm_machine };
+        pause.pauses.send_modify(|count| *count += 1);
+        pause.set_room_key_requests_enabled(false);
+        pause
+    }
+
+    /// Set whether missing room keys get requested from our other devices.
+    fn set_room_key_requests_enabled(&self, _enabled: bool) {
+        if let Some(_olm_machine) = &self.olm_machine {
+            #[cfg(feature = "automatic-room-key-forwarding")]
+            _olm_machine.set_room_key_requests_enabled(_enabled);
+        }
     }
 }
 
 impl Drop for SingleDownloadsPause {
     fn drop(&mut self) {
-        self.pauses.send_modify(|count| *count -= 1);
+        self.pauses.send_modify(|count| {
+            *count -= 1;
+
+            if *count == 0 {
+                self.set_room_key_requests_enabled(true);
+            }
+        });
     }
 }
 

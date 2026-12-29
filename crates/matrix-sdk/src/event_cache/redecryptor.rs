@@ -63,7 +63,8 @@
 //! An event that still can't be decrypted leads to the download of its room key
 //! from the backup. If the application downloads the room keys of all rooms, it
 //! can [pause] this, and R2D2 then waits before it retries the events that we
-//! didn't receive any room keys for.
+//! didn't receive any room keys for. Once nothing else comes in, R2D2 also
+//! requests the room keys that are still missing from our other devices.
 //!
 //! [pause]: crate::encryption::backups::Backups::pause_single_downloads
 //!
@@ -157,6 +158,7 @@ use matrix_sdk_base::{
 };
 #[cfg(doc)]
 use matrix_sdk_common::deserialized_responses::EncryptionInfo;
+use matrix_sdk_common::executor::spawn;
 use ruma::{
     OwnedEventId, OwnedRoomId, RoomId,
     events::{AnySyncTimelineEvent, room::encrypted::OriginalSyncRoomEncryptedEvent},
@@ -200,6 +202,12 @@ const MAX_UTDS_PER_TURN: usize = 500;
 ///
 /// [`Backups::pause_single_downloads`]: crate::encryption::backups::Backups::pause_single_downloads
 const PRIORITIZED_ROOMS_DELAY: Duration = Duration::from_secs(1);
+
+/// How long nothing else must have come in before we request the room keys that
+/// are still missing from our other devices.
+///
+/// The `OlmMachine` doesn't request them any sooner either.
+const ROOM_KEY_REQUESTS_DELAY: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub(super) struct ResolvedUtd {
@@ -1210,6 +1218,10 @@ impl Redecryptor {
         };
         let mut delayed_prioritized_rooms = pin!(prioritized_rooms_stream());
 
+        // Whether we attempted to redecrypt UTDs, so there might be missing room
+        // keys that nobody requested yet.
+        let mut may_miss_room_keys = false;
+
         loop {
             tokio::select! {
                 // Collect everything that came in before it's the next room's
@@ -1376,6 +1388,26 @@ impl Redecryptor {
                     {
                         queue.shift_remove_index(index);
                     }
+
+                    may_miss_room_keys = true;
+                }
+
+                // The room keys that are still missing don't seem to be on their
+                // way. The next sync would request them as well, but that can
+                // take a while.
+                () = sleep(ROOM_KEY_REQUESTS_DELAY), if may_miss_room_keys => {
+                    may_miss_room_keys = false;
+
+                    let Some(client) = cache.upgrade().and_then(|cache| cache.client().ok()) else {
+                        break;
+                    };
+
+                    // We don't want to wait for a slow connection here.
+                    spawn(async move {
+                        if let Err(e) = client.send_outgoing_requests().await {
+                            warn!("Unable to request the missing room keys {e:?}");
+                        }
+                    });
                 }
                 else => break,
             }

@@ -502,16 +502,18 @@ impl Backups {
     /// that can't be decrypted leads to the download of a single room key. If
     /// many are missing, it's a lot faster to download all keys of each room
     /// using [`Self::download_room_keys_for_room()`]. An app that's about to do
-    /// so can use this to avoid that the same room keys are downloaded twice.
+    /// so can use this to avoid that the same room keys are downloaded twice,
+    /// and that they're requested from the user's other devices as well.
     ///
     /// Afterwards, only the room keys that are still missing are downloaded. The
     /// rooms that the app
     /// [prioritized](crate::encryption::Encryption::prioritize_rooms()) only
     /// wait for a moment, so that the user doesn't have to wait until the room
     /// keys of all rooms are there.
-    pub fn pause_single_downloads(&self) -> SingleDownloadsPause {
+    pub async fn pause_single_downloads(&self) -> SingleDownloadsPause {
         SingleDownloadsPause::new(
             self.client.inner.e2ee.backup_state.single_downloads_pauses.clone(),
+            self.client.olm_machine().await.clone(),
         )
     }
 
