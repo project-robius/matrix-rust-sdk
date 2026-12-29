@@ -27,7 +27,7 @@ use ruma::events::room::encrypted::{EncryptedEventScheme, OriginalSyncRoomEncryp
 #[cfg(feature = "experimental-encrypted-state-events")]
 use ruma::serde::JsonCastable;
 use ruma::{OwnedEventId, OwnedRoomId, RoomId, serde::Raw};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::{debug, info, instrument, trace, warn};
 
 use crate::{
@@ -146,6 +146,14 @@ impl BackupDownloadTask {
     #[cfg(not(test))]
     const DOWNLOAD_DELAY_MILLIS: u64 = 100;
 
+    /// How many room keys we download at the same time, so that we don't flood
+    /// the homeserver with requests if lots of them are missing.
+    const MAX_CONCURRENT_DOWNLOADS: usize = 50;
+
+    /// After this time, a download doesn't count anymore, so that the others
+    /// don't have to wait if the homeserver keeps returning errors for it.
+    const MAX_TURN_TIME: Duration = Duration::from_secs(5);
+
     pub(crate) fn new(client: WeakClient) -> Self {
         let (sender, receiver) = mpsc::unbounded_channel();
 
@@ -237,29 +245,45 @@ impl BackupDownloadTask {
         }
     }
 
-    /// Wait until single room keys may be downloaded for the given room.
+    /// Wait until we may download a single room key of the given room.
     ///
-    /// See [`Backups::pause_single_downloads()`].
+    /// The rooms that the application prioritized neither wait for
+    /// [`Backups::pause_single_downloads()`] nor for the other rooms.
+    ///
+    /// Returns the permit for the download, or `None` if the client was
+    /// dropped.
     ///
     /// [`Backups::pause_single_downloads()`]: super::backups::Backups::pause_single_downloads
-    async fn wait_while_paused(state: &Mutex<BackupDownloadTaskListenerState>, room_id: &RoomId) {
+    async fn wait_for_turn(
+        state: &Mutex<BackupDownloadTaskListenerState>,
+        room_id: &RoomId,
+    ) -> Option<OwnedSemaphorePermit> {
         // Don't hold on to the `Client` while waiting.
-        let (mut pauses, mut prioritized_rooms) = {
-            let Some(client) = state.lock().await.client.get() else {
-                return;
-            };
+        let (mut pauses, mut prioritized_rooms, permits, prioritized_permits) = {
+            let state = state.lock().await;
+            let client = state.client.get()?;
             let e2ee = &client.inner.e2ee;
 
             (
                 e2ee.backup_state.single_downloads_pauses.subscribe(),
                 e2ee.prioritized_rooms.subscribe(),
+                state.permits.clone(),
+                state.prioritized_permits.clone(),
             )
         };
 
-        // These only fail if the client was dropped.
         tokio::select! {
-            _ = pauses.wait_for(|count| *count == 0) => {}
-            _ = prioritized_rooms.wait_for(|rooms| rooms.iter().any(|room| room == room_id)) => {}
+            permit = async {
+                pauses.wait_for(|count| *count == 0).await.ok()?;
+                permits.acquire_owned().await.ok()
+            } => permit,
+            permit = async {
+                prioritized_rooms
+                    .wait_for(|rooms| rooms.iter().any(|room| room == room_id))
+                    .await
+                    .ok()?;
+                prioritized_permits.acquire_owned().await.ok()
+            } => permit,
         }
     }
 
@@ -275,7 +299,7 @@ impl BackupDownloadTask {
         #[cfg(not(test))]
         crate::sleep::sleep(Duration::from_millis(Self::DOWNLOAD_DELAY_MILLIS)).await;
 
-        Self::wait_while_paused(&state, &download_request.room_id).await;
+        let permit = Self::wait_for_turn(&state, &download_request.room_id).await;
 
         // Now take the lock, and check that we still want to do a download. If
         // we do, keep hold of a strong reference to the `Client`.
@@ -305,11 +329,19 @@ impl BackupDownloadTask {
         };
 
         // Do the download without holding the lock.
-        let result = client
-            .encryption()
-            .backups()
-            .download_room_key(&download_request.room_id, &download_request.megolm_session_id)
-            .await;
+        let backups = client.encryption().backups();
+        let mut download = pin!(
+            backups
+                .download_room_key(&download_request.room_id, &download_request.megolm_session_id)
+        );
+
+        let result = tokio::select! {
+            result = &mut download => result,
+            () = crate::sleep::sleep(Self::MAX_TURN_TIME) => {
+                drop(permit);
+                download.await
+            }
+        };
 
         // Then take the lock again to update the state.
         {
@@ -356,6 +388,12 @@ struct BackupDownloadTaskListenerState {
     /// Map from event ID to download task
     active_tasks: BTreeMap<OwnedEventId, JoinHandle<()>>,
 
+    /// Limits how many room keys we download at the same time.
+    permits: Arc<Semaphore>,
+
+    /// The same, but for the rooms that the application prioritized.
+    prioritized_permits: Arc<Semaphore>,
+
     /// A list of room keys that we have already downloaded, or are about to
     /// download.
     ///
@@ -377,6 +415,10 @@ impl BackupDownloadTaskListenerState {
             client,
             failures_cache: FailuresCache::with_settings(Duration::from_secs(60 * 60 * 24), 60),
             active_tasks: Default::default(),
+            permits: Arc::new(Semaphore::new(BackupDownloadTask::MAX_CONCURRENT_DOWNLOADS)),
+            prioritized_permits: Arc::new(Semaphore::new(
+                BackupDownloadTask::MAX_CONCURRENT_DOWNLOADS,
+            )),
             downloaded_room_keys: DownloadCache::with_settings(
                 Duration::from_secs(60 * 60 * 24),
                 60,

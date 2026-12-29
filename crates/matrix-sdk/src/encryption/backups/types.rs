@@ -13,12 +13,15 @@
 // limitations under the License.
 
 use std::{
+    collections::BTreeMap,
     sync::{Arc, RwLock},
     time::Duration,
 };
 
 use matrix_sdk_base::crypto::{OlmMachine, RoomKeyImportResult, store::types::RoomKeyCounts};
-use tokio::sync::{broadcast, watch};
+use matrix_sdk_common::locks::Mutex as StdMutex;
+use ruma::{OwnedRoomId, api::client::backup::KeyBackupData, serde::Raw};
+use tokio::sync::{Mutex, broadcast, watch};
 
 use crate::utils::ChannelObservable;
 #[cfg(doc)]
@@ -48,11 +51,26 @@ pub enum UploadState {
     Done,
 }
 
+/// The room, the session ID, and the encrypted data of a room key that we
+/// downloaded.
+pub(super) type DownloadedRoomKey = (OwnedRoomId, String, Raw<KeyBackupData>);
+
 pub(crate) struct BackupClientState {
     pub(super) upload_delay: Arc<RwLock<Duration>>,
     pub(crate) upload_progress: ChannelObservable<UploadState>,
     pub(super) global_state: ChannelObservable<BackupState>,
     pub(super) room_keys_broadcaster: broadcast::Sender<RoomKeyImportResult>,
+
+    /// Held while we import many downloaded room keys, so that only one
+    /// download at a time does that.
+    pub(super) import_lock: Mutex<()>,
+
+    /// The single room keys that we downloaded from each version of the backup,
+    /// but didn't import yet.
+    pub(super) downloaded_single_keys: StdMutex<BTreeMap<String, Vec<DownloadedRoomKey>>>,
+
+    /// Held while we import those.
+    pub(super) single_import_lock: Mutex<()>,
 
     /// Whether a key storage backup exists on the server, as far as we know.
     ///
@@ -135,6 +153,9 @@ impl Default for BackupClientState {
             upload_progress: ChannelObservable::new(UploadState::Idle),
             global_state: Default::default(),
             room_keys_broadcaster: broadcast::Sender::new(100),
+            import_lock: Default::default(),
+            downloaded_single_keys: Default::default(),
+            single_import_lock: Default::default(),
             backup_exists_on_server: RwLock::new(None),
             single_downloads_pauses: Default::default(),
         }
