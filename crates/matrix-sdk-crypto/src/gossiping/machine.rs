@@ -42,6 +42,8 @@ use ruma::{
         RequestAction, SecretName, ToDeviceSecretRequestEvent as SecretRequestEvent,
     },
 };
+#[cfg(feature = "automatic-room-key-forwarding")]
+use tokio::sync::Mutex;
 use tracing::{Span, debug, field::debug, info, instrument, trace, warn};
 use vodozemac::Curve25519PublicKey;
 
@@ -75,16 +77,19 @@ use crate::{
     types::events::{olm_v1::DecryptedSecretPushEvent, secret_push::SecretPushContent},
 };
 
-/// How long we wait for a missing room key to arrive on its own before we
-/// request it from our other devices.
-#[cfg(all(feature = "automatic-room-key-forwarding", not(test)))]
-const ROOM_KEY_REQUEST_DELAY: Duration = Duration::from_secs(10);
-#[cfg(all(feature = "automatic-room-key-forwarding", test))]
-const ROOM_KEY_REQUEST_DELAY: Duration = Duration::ZERO;
+/// How many waiting to-device messages a homeserver should return at once,
+/// according to the Matrix specification. If it returns fewer, that's all of
+/// them.
+#[cfg(feature = "automatic-room-key-forwarding")]
+const MAX_TO_DEVICE_MESSAGES: usize = 100;
+
+/// How long we at most wait for missing room keys that are likely on their way.
+#[cfg(feature = "automatic-room-key-forwarding")]
+const MAX_ARRIVAL_TIME: Duration = Duration::from_secs(60);
 
 /// A room key that we need to decrypt an event, but don't have.
 #[cfg(feature = "automatic-room-key-forwarding")]
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct MissingRoomKey {
     info: SupportedKeyInfo,
     /// The lowest index of the messages that we weren't able to decrypt.
@@ -108,6 +113,21 @@ pub(crate) struct GossipMachineInner {
     /// arrive soon, by [`SecretInfo::as_key()`].
     #[cfg(feature = "automatic-room-key-forwarding")]
     missing_room_keys: StdRwLock<BTreeMap<String, MissingRoomKey>>,
+    /// Held while we request them, so that we only request each of them once.
+    #[cfg(feature = "automatic-room-key-forwarding")]
+    missing_room_keys_lock: Mutex<()>,
+    /// How long we wait for a missing room key to arrive on its own before we
+    /// request it.
+    #[cfg(feature = "automatic-room-key-forwarding")]
+    room_key_request_delay: StdRwLock<Duration>,
+    /// Whether the homeserver might have more to-device messages for us, so that
+    /// missing room keys are likely on their way.
+    #[cfg(feature = "automatic-room-key-forwarding")]
+    is_catching_up: AtomicBool,
+    /// Whether room keys are being downloaded from the backup, which is another
+    /// way for them to arrive.
+    #[cfg(feature = "automatic-room-key-forwarding")]
+    is_downloading: AtomicBool,
     incoming_key_requests: StdRwLock<BTreeMap<RequestInfo, RequestEvent>>,
     wait_queue: WaitQueue,
     users_for_key_claim: Arc<StdRwLock<BTreeMap<OwnedUserId, BTreeSet<OwnedDeviceId>>>>,
@@ -142,6 +162,14 @@ impl GossipMachine {
                 outgoing_requests: Default::default(),
                 #[cfg(feature = "automatic-room-key-forwarding")]
                 missing_room_keys: Default::default(),
+                #[cfg(feature = "automatic-room-key-forwarding")]
+                missing_room_keys_lock: Default::default(),
+                #[cfg(feature = "automatic-room-key-forwarding")]
+                room_key_request_delay: Default::default(),
+                #[cfg(feature = "automatic-room-key-forwarding")]
+                is_catching_up: AtomicBool::new(true),
+                #[cfg(feature = "automatic-room-key-forwarding")]
+                is_downloading: AtomicBool::new(false),
                 incoming_key_requests: Default::default(),
                 wait_queue: WaitQueue::new(),
                 users_for_key_claim,
@@ -178,6 +206,44 @@ impl GossipMachine {
         self.inner.room_key_requests_enabled.load(Ordering::SeqCst)
     }
 
+    /// Configure how long we wait for a missing room key to arrive on its own
+    /// before we request it from our other devices.
+    ///
+    /// If this changes the delay, the time starts now for the ones that are
+    /// missing already.
+    #[cfg(feature = "automatic-room-key-forwarding")]
+    pub fn set_room_key_request_delay(&self, delay: Duration) {
+        if mem::replace(&mut *self.inner.room_key_request_delay.write(), delay) != delay {
+            for key in self.inner.missing_room_keys.write().values_mut() {
+                key.since = Instant::now();
+            }
+        }
+    }
+
+    /// Let us know whether room keys are being downloaded from the backup.
+    #[cfg(feature = "automatic-room-key-forwarding")]
+    pub fn set_is_downloading_room_keys(&self, is_downloading: bool) {
+        self.inner.is_downloading.store(is_downloading, Ordering::SeqCst);
+    }
+
+    /// Must be called before we handle a sync response with this many to-device
+    /// messages.
+    #[cfg(feature = "automatic-room-key-forwarding")]
+    pub fn on_sync_response_received(&self, num_to_device_messages: usize) {
+        // They might contain missing room keys, so wait until they're handled.
+        if num_to_device_messages > 0 {
+            self.inner.is_catching_up.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Must be called once we handled a sync response with this many to-device
+    /// messages.
+    #[cfg(feature = "automatic-room-key-forwarding")]
+    pub fn on_sync_response_handled(&self, num_to_device_messages: usize) {
+        let is_catching_up = num_to_device_messages >= MAX_TO_DEVICE_MESSAGES;
+        self.inner.is_catching_up.store(is_catching_up, Ordering::SeqCst);
+    }
+
     /// Load stored outgoing requests that were not yet sent out.
     async fn load_outgoing_requests(&self) -> Result<Vec<OutgoingRequest>, CryptoStoreError> {
         Ok(self
@@ -201,13 +267,18 @@ impl GossipMachine {
         &self.inner.store.static_account().device_id
     }
 
-    pub async fn outgoing_to_device_requests(
-        &self,
-    ) -> Result<Vec<OutgoingRequest>, CryptoStoreError> {
+    /// Get the requests that ask our other devices for room keys and secrets.
+    pub async fn outgoing_key_requests(&self) -> Result<Vec<OutgoingRequest>, CryptoStoreError> {
         #[cfg(feature = "automatic-room-key-forwarding")]
         self.request_missing_room_keys().await?;
 
-        let mut key_requests = self.load_outgoing_requests().await?;
+        self.load_outgoing_requests().await
+    }
+
+    pub async fn outgoing_to_device_requests(
+        &self,
+    ) -> Result<Vec<OutgoingRequest>, CryptoStoreError> {
+        let mut key_requests = self.outgoing_key_requests().await?;
         let key_forwards: Vec<OutgoingRequest> =
             self.inner.outgoing_requests.read().values().cloned().collect();
         key_requests.extend(key_forwards);
@@ -923,9 +994,9 @@ impl GossipMachine {
     /// Create a new outgoing key request for the key with the given session id,
     /// unless it arrives soon.
     ///
-    /// Events often arrive before their room key does, so we wait for a moment
-    /// before we bother our other devices, see
-    /// [`Self::request_missing_room_keys()`].
+    /// Events often arrive before their room key does, so we might wait for a
+    /// moment before we bother our other devices, see
+    /// [`Self::set_room_key_request_delay()`].
     ///
     /// This does nothing if a request for this key has already been sent out.
     ///
@@ -948,12 +1019,14 @@ impl GossipMachine {
 
         if let Some(info) = event.room_key_info(room_id) {
             let secret_info = SecretInfo::from(info.clone());
+            let id = secret_info.as_key();
+            let is_known = self.inner.missing_room_keys.read().contains_key(&id);
 
-            if self.should_request_key(&secret_info).await? {
+            if is_known || self.should_request_key(&secret_info).await? {
                 self.inner
                     .missing_room_keys
                     .write()
-                    .entry(secret_info.as_key())
+                    .entry(id)
                     .and_modify(|key| key.message_index = key.message_index.min(message_index))
                     .or_insert_with(|| MissingRoomKey {
                         info,
@@ -980,27 +1053,37 @@ impl GossipMachine {
             return Ok(());
         }
 
-        let missing_room_keys: Vec<_> = self
+        let _guard = self.inner.missing_room_keys_lock.lock().await;
+
+        let mut delay = *self.inner.room_key_request_delay.read();
+        let are_likely_on_their_way = self.inner.is_catching_up.load(Ordering::SeqCst)
+            || self.inner.is_downloading.load(Ordering::SeqCst);
+        if !delay.is_zero() && are_likely_on_their_way {
+            delay = delay.max(MAX_ARRIVAL_TIME);
+        }
+
+        let missing_room_keys: BTreeMap<_, _> = self
             .inner
             .missing_room_keys
-            .write()
-            .extract_if(.., |_, key| key.since.elapsed() >= ROOM_KEY_REQUEST_DELAY)
-            .map(|(_, key)| key)
+            .read()
+            .iter()
+            .filter(|(_, key)| key.since.elapsed() >= delay)
+            .map(|(id, key)| (id.clone(), key.clone()))
             .collect();
         let mut changes = Changes::default();
 
-        for MissingRoomKey { info, message_index, .. } in missing_room_keys {
+        for MissingRoomKey { info, message_index, .. } in missing_room_keys.values() {
             let session = self
                 .inner
                 .store
                 .get_inbound_group_session(info.room_id(), info.session_id())
                 .await?;
 
-            if session.is_none_or(|session| session.first_known_index() > message_index) {
+            if session.is_none_or(|session| session.first_known_index() > *message_index) {
                 changes.key_requests.push(GossipRequest {
                     request_recipient: self.user_id().to_owned(),
                     request_id: TransactionId::new(),
-                    info: info.into(),
+                    info: info.clone().into(),
                     sent_out: false,
                 });
             }
@@ -1009,6 +1092,10 @@ impl GossipMachine {
         if !changes.key_requests.is_empty() {
             self.inner.store.save_changes(changes).await?;
         }
+
+        // This comes last because our caller might get cancelled at any time, for
+        // example when the connection is lost.
+        self.inner.missing_room_keys.write().retain(|id, _| !missing_room_keys.contains_key(id));
 
         Ok(())
     }

@@ -625,6 +625,36 @@ impl OlmMachine {
         self.inner.key_request_machine.are_room_key_requests_enabled()
     }
 
+    /// Set how long to wait for a missing room key to arrive on its own before
+    /// it's requested from our other devices.
+    ///
+    /// We wait longer than that while the homeserver might have more to-device
+    /// messages for us, or while [room keys are being downloaded], since the
+    /// missing one is likely among them.
+    ///
+    /// By default, missing room keys are requested right away, i.e. with the
+    /// next [`OlmMachine::outgoing_requests`].
+    ///
+    /// See also [`OlmMachine::set_room_key_requests_enabled`].
+    ///
+    /// [room keys are being downloaded]: OlmMachine::set_is_downloading_room_keys
+    #[cfg(feature = "automatic-room-key-forwarding")]
+    pub fn set_room_key_request_delay(&self, delay: Duration) {
+        self.inner.key_request_machine.set_room_key_request_delay(delay)
+    }
+
+    /// Let the machine know whether room keys are being downloaded from the
+    /// server-side backup, so that it doesn't request the same ones from our
+    /// other devices.
+    ///
+    /// This only makes a difference if there's a [delay].
+    ///
+    /// [delay]: OlmMachine::set_room_key_request_delay
+    #[cfg(feature = "automatic-room-key-forwarding")]
+    pub fn set_is_downloading_room_keys(&self, is_downloading: bool) {
+        self.inner.key_request_machine.set_is_downloading_room_keys(is_downloading)
+    }
+
     /// Enable or disable room key forwarding.
     ///
     /// If room key forwarding is enabled, we will automatically reply to
@@ -688,6 +718,19 @@ impl OlmMachine {
         }
 
         Ok(requests)
+    }
+
+    /// Get only those [outgoing requests] that ask our other devices for room
+    /// keys and secrets that we don't have.
+    ///
+    /// There must never be two calls at the same time that send out all of the
+    /// outgoing requests, since both would upload the same one-time keys. In
+    /// contrast, these requests don't depend on the state of our account, and it
+    /// doesn't matter if they're sent out twice.
+    ///
+    /// [outgoing requests]: OlmMachine::outgoing_requests
+    pub async fn outgoing_key_requests(&self) -> StoreResult<Vec<OutgoingRequest>> {
+        self.inner.key_request_machine.outgoing_key_requests().await
     }
 
     /// Generate an "out-of-band" key query request for the given set of users.
@@ -1924,6 +1967,11 @@ impl OlmMachine {
         decryption_settings: &DecryptionSettings,
         is_missing_count_zero: bool,
     ) -> OlmResult<(Vec<ProcessedToDeviceEvent>, Vec<RoomKeyInfo>)> {
+        #[cfg(feature = "automatic-room-key-forwarding")]
+        let num_to_device_events = sync_changes.to_device_events.len();
+        #[cfg(feature = "automatic-room-key-forwarding")]
+        self.inner.key_request_machine.on_sync_response_received(num_to_device_events);
+
         let mut store_transaction = self.inner.store.transaction().await;
 
         {
@@ -1946,6 +1994,9 @@ impl OlmMachine {
 
         self.store().save_changes(changes).await?;
         store_transaction.commit().await?;
+
+        #[cfg(feature = "automatic-room-key-forwarding")]
+        self.inner.key_request_machine.on_sync_response_handled(num_to_device_events);
 
         Ok((events, room_key_updates))
     }

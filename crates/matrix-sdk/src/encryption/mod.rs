@@ -966,27 +966,49 @@ impl Client {
 
     #[instrument(skip_all)]
     pub(crate) async fn send_outgoing_requests(&self) -> Result<()> {
-        const MAX_CONCURRENT_REQUESTS: usize = 20;
-
         // This is needed because sometimes we need to automatically claim some
         // one-time keys to unwedge an existing Olm session.
         if let Err(e) = self.claim_one_time_keys(iter::empty()).await {
             warn!("Error while claiming one-time keys {:?}", e);
         }
 
-        let outgoing_requests = stream::iter(
-            self.olm_machine()
-                .await
-                .as_ref()
-                .ok_or(Error::NoOlmMachine)?
-                .outgoing_requests()
-                .await?,
-        )
-        .map(|r| self.send_outgoing_request(r));
+        let requests = self
+            .olm_machine()
+            .await
+            .as_ref()
+            .ok_or(Error::NoOlmMachine)?
+            .outgoing_requests()
+            .await?;
+        self.send_all_outgoing_requests(requests).await;
 
-        let requests = outgoing_requests.buffer_unordered(MAX_CONCURRENT_REQUESTS);
+        Ok(())
+    }
 
-        requests
+    /// Request the room keys and secrets that we don't have from our other
+    /// devices.
+    ///
+    /// The encryption sync does so as well, along with all other outgoing
+    /// requests. Unlike those, these ones can be sent at any time.
+    #[instrument(skip_all)]
+    pub(crate) async fn send_outgoing_key_requests(&self) -> Result<()> {
+        let requests = self
+            .olm_machine()
+            .await
+            .as_ref()
+            .ok_or(Error::NoOlmMachine)?
+            .outgoing_key_requests()
+            .await?;
+        self.send_all_outgoing_requests(requests).await;
+
+        Ok(())
+    }
+
+    async fn send_all_outgoing_requests(&self, requests: Vec<OutgoingRequest>) {
+        const MAX_CONCURRENT_REQUESTS: usize = 20;
+
+        stream::iter(requests)
+            .map(|r| self.send_outgoing_request(r))
+            .buffer_unordered(MAX_CONCURRENT_REQUESTS)
             .for_each(|r| async move {
                 match r {
                     Ok(_) => (),
@@ -994,8 +1016,6 @@ impl Client {
                 }
             })
             .await;
-
-        Ok(())
     }
 }
 

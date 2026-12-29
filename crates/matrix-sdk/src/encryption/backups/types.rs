@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 
-use matrix_sdk_base::crypto::{OlmMachine, RoomKeyImportResult, store::types::RoomKeyCounts};
+use matrix_sdk_base::crypto::{RoomKeyImportResult, store::types::RoomKeyCounts};
 use matrix_sdk_common::locks::Mutex as StdMutex;
 use ruma::{OwnedRoomId, api::client::backup::KeyBackupData, serde::Raw};
 use tokio::sync::{Mutex, broadcast, watch};
@@ -79,8 +79,16 @@ pub(crate) struct BackupClientState {
     /// the server was changed by some other client, we will have a old value.
     pub(super) backup_exists_on_server: RwLock<Option<bool>>,
 
-    /// How many [`SingleDownloadsPause`]s there are right now.
+    /// How many [`SingleDownloadsPause`]s keep us from downloading single room
+    /// keys.
     pub(crate) single_downloads_pauses: watch::Sender<usize>,
+
+    /// How many [`SingleDownloadsPause`]s keep us from requesting room keys from
+    /// our other devices.
+    pub(crate) key_request_pauses: watch::Sender<usize>,
+
+    /// Whether any single room keys are being downloaded, or wait for that.
+    pub(crate) is_downloading_single_keys: watch::Sender<bool>,
 }
 
 impl BackupClientState {
@@ -105,42 +113,49 @@ impl BackupClientState {
     }
 }
 
-/// A guard that pauses the automatic downloads of single room keys.
+/// A guard that pauses the automatic downloads of single room keys, and the
+/// requests for missing ones that we send to our other devices.
 ///
 /// Created by [`Backups::pause_single_downloads()`].
 #[derive(Debug)]
 #[must_use = "the downloads continue once this is dropped"]
 pub struct SingleDownloadsPause {
-    pauses: watch::Sender<usize>,
-    olm_machine: Option<OlmMachine>,
+    downloads: Option<Pause>,
+    _key_requests: Pause,
 }
 
 impl SingleDownloadsPause {
-    pub(super) fn new(pauses: watch::Sender<usize>, olm_machine: Option<OlmMachine>) -> Self {
-        let pause = Self { pauses, olm_machine };
-        pause.pauses.send_modify(|count| *count += 1);
-        pause.set_room_key_requests_enabled(false);
-        pause
+    pub(super) fn new(state: &BackupClientState) -> Self {
+        Self {
+            downloads: Some(Pause::new(&state.single_downloads_pauses)),
+            _key_requests: Pause::new(&state.key_request_pauses),
+        }
     }
 
-    /// Set whether missing room keys get requested from our other devices.
-    fn set_room_key_requests_enabled(&self, _enabled: bool) {
-        if let Some(_olm_machine) = &self.olm_machine {
-            #[cfg(feature = "automatic-room-key-forwarding")]
-            _olm_machine.set_room_key_requests_enabled(_enabled);
-        }
+    /// Let the SDK download single room keys again, for example because it takes
+    /// too long to download the ones of whole rooms.
+    ///
+    /// It still doesn't request any from our other devices until this guard is
+    /// dropped.
+    pub fn resume_single_downloads(&mut self) {
+        self.downloads = None;
     }
 }
 
-impl Drop for SingleDownloadsPause {
-    fn drop(&mut self) {
-        self.pauses.send_modify(|count| {
-            *count -= 1;
+/// Something is paused as long as at least one of these exists for it.
+#[derive(Debug)]
+struct Pause(watch::Sender<usize>);
 
-            if *count == 0 {
-                self.set_room_key_requests_enabled(true);
-            }
-        });
+impl Pause {
+    fn new(count: &watch::Sender<usize>) -> Self {
+        count.send_modify(|count| *count += 1);
+        Self(count.clone())
+    }
+}
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
     }
 }
 
@@ -158,6 +173,8 @@ impl Default for BackupClientState {
             single_import_lock: Default::default(),
             backup_exists_on_server: RwLock::new(None),
             single_downloads_pauses: Default::default(),
+            key_request_pauses: Default::default(),
+            is_downloading_single_keys: Default::default(),
         }
     }
 }

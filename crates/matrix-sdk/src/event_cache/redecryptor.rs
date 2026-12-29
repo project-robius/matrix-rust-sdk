@@ -140,7 +140,10 @@ use std::{
 
 use as_variant::as_variant;
 use futures_core::Stream;
-use futures_util::{StreamExt, future::try_join_all};
+use futures_util::{
+    StreamExt,
+    future::{OptionFuture, try_join_all},
+};
 use indexmap::IndexMap;
 #[cfg(feature = "e2e-encryption")]
 use matrix_sdk_base::deserialized_responses::UnableToDecryptReason;
@@ -158,12 +161,13 @@ use matrix_sdk_base::{
 };
 #[cfg(doc)]
 use matrix_sdk_common::deserialized_responses::EncryptionInfo;
-use matrix_sdk_common::executor::spawn;
+use matrix_sdk_common::executor::{JoinHandleExt as _, spawn};
 use ruma::{
     OwnedEventId, OwnedRoomId, RoomId,
     events::{AnySyncTimelineEvent, room::encrypted::OriginalSyncRoomEncryptedEvent},
     push::Action,
     serde::Raw,
+    time::Instant,
 };
 use tokio::sync::{
     Notify,
@@ -203,11 +207,9 @@ const MAX_UTDS_PER_TURN: usize = 500;
 /// [`Backups::pause_single_downloads`]: crate::encryption::backups::Backups::pause_single_downloads
 const PRIORITIZED_ROOMS_DELAY: Duration = Duration::from_secs(1);
 
-/// How long nothing else must have come in before we request the room keys that
-/// are still missing from our other devices.
-///
-/// The `OlmMachine` doesn't request them any sooner either.
-const ROOM_KEY_REQUESTS_DELAY: Duration = Duration::from_secs(10);
+/// How long we wait for missing room keys to arrive on their own before we
+/// request them from our other devices.
+const ROOM_KEY_REQUEST_DELAY: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
 pub(super) struct ResolvedUtd {
@@ -1115,6 +1117,9 @@ impl Redecryptor {
         let backup_state_stream = client.encryption().backups().state_stream();
         let single_downloads_pauses =
             client.inner.e2ee.backup_state.single_downloads_pauses.subscribe();
+        let key_request_pauses = client.inner.e2ee.backup_state.key_request_pauses.subscribe();
+        let is_downloading_single_keys =
+            client.inner.e2ee.backup_state.is_downloading_single_keys.subscribe();
         let prioritized_rooms = client.inner.e2ee.prioritized_rooms.subscribe();
 
         // Process the room key stream in a separate task so we collect them
@@ -1153,6 +1158,8 @@ impl Redecryptor {
                     linked_chunk_stream,
                     backup_state_stream,
                     single_downloads_pauses,
+                    key_request_pauses,
+                    is_downloading_single_keys,
                     prioritized_rooms,
                     collator,
                     collator_notify,
@@ -1162,6 +1169,31 @@ impl Redecryptor {
             .abort_on_drop();
 
         Self { main_task, collator_task }
+    }
+
+    /// Tell the [`OlmMachine`] how long to wait for missing room keys before it
+    /// requests them from our other devices.
+    ///
+    /// While the application downloads the room keys of all rooms, it doesn't
+    /// request any.
+    #[cfg_attr(not(feature = "automatic-room-key-forwarding"), allow(unused_variables))]
+    async fn update_room_key_requests(cache: &Weak<EventCacheInner>) {
+        #[cfg(feature = "automatic-room-key-forwarding")]
+        if let Some(client) = cache.upgrade().and_then(|cache| cache.client().ok())
+            && let Some(olm_machine) = client.olm_machine().await.as_ref()
+        {
+            // These can't change while we borrow them, so a task that sees a newer value
+            // sets it after us.
+            let pauses = client.inner.e2ee.backup_state.key_request_pauses.borrow();
+            let is_downloading = client.inner.e2ee.backup_state.is_downloading_single_keys.borrow();
+
+            olm_machine.set_is_downloading_room_keys(*is_downloading);
+            olm_machine.set_room_key_request_delay(if *pauses == 0 {
+                ROOM_KEY_REQUEST_DELAY
+            } else {
+                Duration::MAX
+            });
+        }
     }
 
     /// (Re)-subscribe to the room key stream from the [`OlmMachine`].
@@ -1194,6 +1226,8 @@ impl Redecryptor {
         events_stream: BroadcastStream<RoomEventCacheLinkedChunkUpdate>,
         backup_state_stream: impl Stream<Item = Result<BackupState, BroadcastStreamRecvError>>,
         mut single_downloads_pauses: watch::Receiver<usize>,
+        mut key_request_pauses: watch::Receiver<usize>,
+        mut is_downloading_single_keys: watch::Receiver<bool>,
         prioritized_rooms: watch::Receiver<Vec<OwnedRoomId>>,
         collator: Arc<Mutex<RoomKeyCollator>>,
         collator_notify: Arc<Notify>,
@@ -1218,11 +1252,17 @@ impl Redecryptor {
         };
         let mut delayed_prioritized_rooms = pin!(prioritized_rooms_stream());
 
-        // Whether we attempted to redecrypt UTDs, so there might be missing room
-        // keys that nobody requested yet.
-        let mut may_miss_room_keys = false;
+        // When we last attempted to redecrypt UTDs, and when to request the room
+        // keys that are still missing then.
+        let mut last_attempt = Instant::now();
+        let mut room_key_requests_at = None;
+        // The task that requests them, which stops along with this one.
+        let mut room_key_requests_task = None;
 
         loop {
+            let until_room_key_requests = room_key_requests_at
+                .map(|at: Instant| at.saturating_duration_since(Instant::now()));
+
             tokio::select! {
                 // Collect everything that came in before it's the next room's
                 // turn, so that we do as much as possible in one go.
@@ -1340,6 +1380,22 @@ impl Redecryptor {
                     }
                 }
 
+                // The application starts or stops downloading the room keys of
+                // all rooms.
+                Ok(()) = key_request_pauses.changed() => {
+                    Self::update_room_key_requests(&cache).await;
+
+                    // This also made the time start anew.
+                    last_attempt = Instant::now();
+                    room_key_requests_at =
+                        room_key_requests_at.map(|_| last_attempt + ROOM_KEY_REQUEST_DELAY);
+                }
+
+                // We start or stop downloading single room keys.
+                Ok(()) = is_downloading_single_keys.changed() => {
+                    Self::update_room_key_requests(&cache).await;
+                }
+
                 // From now on, room keys get downloaded from the new backup
                 // on-demand.
                 () = async { let _ = single_downloads_pauses.wait_for(|count| *count == 0).await; }, if is_waiting_for_downloads => {
@@ -1389,25 +1445,34 @@ impl Redecryptor {
                         queue.shift_remove_index(index);
                     }
 
-                    may_miss_room_keys = true;
+                    last_attempt = Instant::now();
+                    room_key_requests_at.get_or_insert(last_attempt + ROOM_KEY_REQUEST_DELAY);
                 }
 
                 // The room keys that are still missing don't seem to be on their
                 // way. The next sync would request them as well, but that can
                 // take a while.
-                () = sleep(ROOM_KEY_REQUESTS_DELAY), if may_miss_room_keys => {
-                    may_miss_room_keys = false;
+                () = sleep(until_room_key_requests.unwrap_or_default()), if until_room_key_requests.is_some() && room_key_requests_task.is_none() && *key_request_pauses.borrow() == 0 && !*is_downloading_single_keys.borrow() => {
+                    // It's too early for the ones that we noticed in the meantime.
+                    let next = last_attempt + ROOM_KEY_REQUEST_DELAY;
+                    room_key_requests_at = (next > Instant::now()).then_some(next);
 
                     let Some(client) = cache.upgrade().and_then(|cache| cache.client().ok()) else {
                         break;
                     };
 
                     // We don't want to wait for a slow connection here.
-                    spawn(async move {
-                        if let Err(e) = client.send_outgoing_requests().await {
-                            warn!("Unable to request the missing room keys {e:?}");
-                        }
-                    });
+                    room_key_requests_task = Some(
+                        spawn(async move {
+                            if let Err(e) = client.send_outgoing_key_requests().await {
+                                warn!("Unable to request the missing room keys {e:?}");
+                            }
+                        })
+                        .abort_on_drop(),
+                    );
+                }
+                Some(_) = OptionFuture::from(room_key_requests_task.as_mut()) => {
+                    room_key_requests_task = None;
                 }
                 else => break,
             }
@@ -1428,6 +1493,8 @@ impl Redecryptor {
         // which our existing streams will return `None`. We loop and
         // re-subscribe when this happen.
         'resubscribe: loop {
+            Self::update_room_key_requests(&cache).await;
+
             let Some((room_key_stream, withheld_stream)) =
                 Self::subscribe_to_room_key_stream(&cache).await
             else {
@@ -1460,7 +1527,11 @@ impl Redecryptor {
                                 collator.lock().lagged = true;
                             }
                             None => {
-                                // The sender was dropped - resubscribe.
+                                // Report that the stream got recreated so
+                                // listeners know about it, at the same time retry
+                                // to decrypt anything we have cached in memory.
+                                collator.lock().lagged = true;
+                                notify.notify_one();
                                 continue 'resubscribe
                             }
                         }

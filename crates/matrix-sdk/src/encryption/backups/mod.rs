@@ -531,11 +531,11 @@ impl Backups {
     /// [prioritized](crate::encryption::Encryption::prioritize_rooms()) only
     /// wait for a moment, so that the user doesn't have to wait until the room
     /// keys of all rooms are there.
-    pub async fn pause_single_downloads(&self) -> SingleDownloadsPause {
-        SingleDownloadsPause::new(
-            self.client.inner.e2ee.backup_state.single_downloads_pauses.clone(),
-            self.client.olm_machine().await.clone(),
-        )
+    ///
+    /// If it takes long anyway, for example due to a slow connection, the app can
+    /// use [`SingleDownloadsPause::resume_single_downloads()`].
+    pub fn pause_single_downloads(&self) -> SingleDownloadsPause {
+        SingleDownloadsPause::new(&self.client.inner.e2ee.backup_state)
     }
 
     /// Download a single room key from the server-side key backup.

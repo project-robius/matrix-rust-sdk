@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::BTreeMap, pin::pin, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, mem, pin::pin, sync::Arc, time::Duration};
 
 use futures_core::Stream;
 use futures_util::StreamExt;
@@ -241,6 +241,7 @@ impl BackupDownloadTask {
                 let task =
                     spawn(Self::handle_download_request(state.clone(), room_key_download_request));
                 state_guard.active_tasks.insert(event_id, task);
+                state_guard.update_is_downloading();
             }
         }
     }
@@ -317,6 +318,7 @@ impl BackupDownloadTask {
                 // We decided against doing a download. Mark the job done for
                 // this event before dropping the lock.
                 state.active_tasks.remove(&download_request.event_id);
+                state.update_is_downloading();
                 return;
             }
 
@@ -372,6 +374,7 @@ impl BackupDownloadTask {
             }
 
             state.active_tasks.remove(&download_request.event_id);
+            state.update_is_downloading();
         }
     }
 }
@@ -423,6 +426,20 @@ impl BackupDownloadTaskListenerState {
                 Duration::from_secs(60 * 60 * 24),
                 60,
             ),
+        }
+    }
+
+    /// Let others know whether we're downloading any room keys.
+    fn update_is_downloading(&self) {
+        if let Some(client) = self.client.get() {
+            let is_downloading = !self.active_tasks.is_empty();
+
+            client
+                .inner
+                .e2ee
+                .backup_state
+                .is_downloading_single_keys
+                .send_if_modified(|value| mem::replace(value, is_downloading) != is_downloading);
         }
     }
 
