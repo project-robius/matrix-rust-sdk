@@ -329,7 +329,10 @@ impl SlidingSyncBuilder {
 
             lists,
 
-            position: Arc::new(AsyncMutex::new(SlidingSyncPositionMarkers { pos })),
+            position: Arc::new(AsyncMutex::new(SlidingSyncPositionMarkers {
+                pos,
+                has_more_to_device_messages: false,
+            })),
 
             room_subscriptions: StdRwLock::new(self.room_subscriptions),
             extensions,

@@ -472,6 +472,11 @@ impl SlidingSync {
         debug!(previous_pos = position.pos, new_pos = pos, "Updating `pos`");
 
         position.pos = pos;
+        position.has_more_to_device_messages =
+            sliding_sync_response.extensions.to_device.is_some_and(|to_device| {
+                let limit = self.inner.extensions.to_device.limit.map_or(100, u64::from);
+                to_device.events.len() as u64 >= limit
+            });
 
         Ok(update_summary)
     }
@@ -571,6 +576,9 @@ impl SlidingSync {
         // The `timeout` query is necessary when all lists require it. Please
         // see [`SlidingSyncList::requires_timeout`].
         let timeout = match timeout {
+            // Synapse would wait for new events, and only then send the to-device messages
+            // that it already has.
+            _ if position_guard.has_more_to_device_messages => None,
             PollTimeout::None => None,
             PollTimeout::Some(timeout) => Some(Duration::from_secs(timeout.into())),
             PollTimeout::Default => Some(self.inner.poll_timeout),
@@ -1046,6 +1054,10 @@ pub(super) struct SlidingSyncPositionMarkers {
     /// An ephemeral position in the current stream, as received from the
     /// previous `/sync` response, or `None` for the first request.
     pos: Option<String>,
+
+    /// Whether more to-device messages are probably waiting on the homeserver,
+    /// since the previous `/sync` response had as many as it can have.
+    has_more_to_device_messages: bool,
 }
 
 /// A summary of the updates received after a sync (like in
