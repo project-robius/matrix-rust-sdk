@@ -37,10 +37,7 @@ use matrix_sdk_base::{
 use matrix_sdk_store_encryption::StoreCipher;
 use ruma::{MilliSecondsSinceUnixEpoch, MxcUri, OwnedMxcUri, time::SystemTime};
 use rusqlite::{OptionalExtension, params_from_iter};
-use tokio::{
-    fs,
-    sync::{Mutex, OwnedMutexGuard},
-};
+use tokio::{fs, sync::OwnedMutexGuard};
 use tracing::{debug, instrument};
 
 use crate::{
@@ -50,6 +47,7 @@ use crate::{
         SqliteConnectionsInner,
     },
     error::{Error, Result},
+    pause,
     utils::{
         EncryptableStore, SqliteAsyncConnExt, SqliteKeyValueStoreAsyncConnExt,
         SqliteKeyValueStoreConnExt, SqliteTransactionExt, time_to_timestamp,
@@ -125,6 +123,7 @@ impl SqliteMediaStore {
     pub async fn open_with_config(config: &SqliteStoreConfig) -> Result<Self, OpenStoreError> {
         debug!(?config);
 
+        let _resumed = pause::wait_until_resumed().await;
         let _timer = timer!("open_with_config");
 
         fs::create_dir_all(&config.path).await.map_err(OpenStoreError::CreateDir)?;
@@ -173,11 +172,8 @@ impl SqliteMediaStore {
         let last_media_cleanup_time = conn.get_serialized_kv(keys::LAST_MEDIA_CLEANUP_TIME).await?;
         media_service.restore(media_retention_policy, last_media_cleanup_time);
 
-        let connections = SqliteConnectionsInner {
-            pool,
-            // Use `conn` as our selected write connection.
-            write_connection: Arc::new(Mutex::new(conn)),
-        };
+        // Use `conn` as our selected write connection.
+        let connections = SqliteConnectionsInner::new(pool, conn);
 
         Ok(Self {
             store_cipher,

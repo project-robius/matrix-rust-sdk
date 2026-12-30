@@ -30,6 +30,7 @@ mod error;
 mod event_cache_store;
 #[cfg(feature = "media-store")]
 mod media_store;
+mod pause;
 #[cfg(feature = "state-store")]
 mod state_store;
 mod utils;
@@ -52,6 +53,7 @@ pub use self::event_cache_store::{
 };
 #[cfg(feature = "media-store")]
 pub use self::media_store::{DATABASE_NAME as MEDIA_STORE_DATABASE_NAME, SqliteMediaStore};
+pub use self::pause::{PausedSqliteWrites, pause_sqlite_writes};
 #[cfg(feature = "state-store")]
 pub use self::state_store::{DATABASE_NAME as STATE_STORE_DATABASE_NAME, SqliteStateStore};
 

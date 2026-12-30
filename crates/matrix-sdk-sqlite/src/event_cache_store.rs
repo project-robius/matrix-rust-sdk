@@ -44,10 +44,7 @@ use ruma::{
     EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, RoomId, events::relation::RelationType,
 };
 use rusqlite::{OptionalExtension, ToSql, Transaction, params, params_from_iter};
-use tokio::{
-    fs,
-    sync::{Mutex, OwnedMutexGuard},
-};
+use tokio::{fs, sync::OwnedMutexGuard};
 use tracing::{debug, error, instrument, trace};
 
 use crate::{
@@ -57,6 +54,7 @@ use crate::{
         SqliteConnectionsInner,
     },
     error::{Error, Result},
+    pause,
     utils::{
         EncryptableStore, Key, SqliteAsyncConnExt, SqliteKeyValueStoreAsyncConnExt,
         SqliteKeyValueStoreConnExt, SqliteTransactionExt, host_parameters,
@@ -217,6 +215,7 @@ impl SqliteEventCacheStore {
     pub async fn open_with_config(config: &SqliteStoreConfig) -> Result<Self, OpenStoreError> {
         debug!(?config);
 
+        let _resumed = pause::wait_until_resumed().await;
         let _timer = timer!("open_with_config");
 
         fs::create_dir_all(&config.path).await.map_err(OpenStoreError::CreateDir)?;
@@ -261,11 +260,8 @@ impl SqliteEventCacheStore {
             None => None,
         };
 
-        let connections = SqliteConnectionsInner {
-            pool,
-            // Use `conn` as our selected write connection.
-            write_connection: Arc::new(Mutex::new(conn)),
-        };
+        // Use `conn` as our selected write connection.
+        let connections = SqliteConnectionsInner::new(pool, conn);
 
         Ok(Self {
             encryption: Arc::new(Encryption { cipher }),

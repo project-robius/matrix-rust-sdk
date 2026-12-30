@@ -75,6 +75,8 @@ use tokio::{
 };
 use tracing::{info, warn};
 
+use crate::pause;
+
 /// The default runtime used by `matrix-sdk-sqlite` for `deadpool`.
 pub const RUNTIME: Runtime = Runtime::Tokio1;
 
@@ -191,6 +193,17 @@ pub(crate) struct SqliteConnectionsInner {
     /// obtain an `OwnedMutexGuard<Connection>` without holding the outer
     /// `connections` mutex across await points.
     pub write_connection: Arc<Mutex<Connection>>,
+}
+
+impl SqliteConnectionsInner {
+    /// Create the connections of an active store, whose writes
+    /// [`crate::pause_sqlite_writes`] can pause from now on.
+    pub fn new(pool: Pool, write_connection: Connection) -> Self {
+        let write_connection = Arc::new(Mutex::new(write_connection));
+        pause::register_write_connection(&write_connection);
+
+        Self { pool, write_connection }
+    }
 }
 
 /// The wrapper holding the [`SqliteConnectionsInner`] of a store.
@@ -328,6 +341,7 @@ pub(crate) async fn reopen_connections(
     pool_config: PoolConfig,
     runtime_config: crate::RuntimeConfig,
 ) -> crate::error::Result<()> {
+    let _resumed = pause::wait_until_resumed().await;
     let mut guard = connections.lock().await;
     if guard.is_some() {
         // Not closed — idempotent.
@@ -364,7 +378,7 @@ pub(crate) async fn build_connections(
 
     let write_conn = pool.get().await?;
 
-    Ok(SqliteConnectionsInner { pool, write_connection: Arc::new(Mutex::new(write_conn)) })
+    Ok(SqliteConnectionsInner::new(pool, write_conn))
 }
 
 #[cfg(all(test, feature = "state-store"))]

@@ -59,6 +59,7 @@ use crate::{
         SqliteConnectionsInner,
     },
     error::{Error, Result},
+    pause,
     utils::{
         EncryptableStore, Key, SqliteAsyncConnExt, SqliteKeyValueStoreAsyncConnExt,
         SqliteKeyValueStoreConnExt, map_interact_err,
@@ -131,11 +132,7 @@ impl SqliteCryptoStore {
         Ok(Self {
             store_cipher,
             connections: Arc::new(
-                SqliteConnections::new(SqliteConnectionsInner {
-                    pool,
-                    write_connection: Arc::new(Mutex::new(conn)),
-                })
-                .await,
+                SqliteConnections::new(SqliteConnectionsInner::new(pool, conn)).await,
             ),
             db_path,
             pool_config,
@@ -165,6 +162,8 @@ impl SqliteCryptoStore {
 
     /// Open the SQLite-based crypto store with the config open config.
     pub async fn open_with_config(config: &SqliteStoreConfig) -> Result<Self, OpenStoreError> {
+        let _resumed = pause::wait_until_resumed().await;
+
         fs::create_dir_all(&config.path).await.map_err(OpenStoreError::CreateDir)?;
 
         let pool = config.build_pool_of_connections(DATABASE_NAME)?;
