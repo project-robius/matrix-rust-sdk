@@ -90,8 +90,9 @@ pub use http_client::{SupportedAuthScheme, SupportedPathBuilder, TransmissionPro
 pub use matrix_sdk_sqlite::SqliteCryptoStore;
 #[cfg(feature = "sqlite")]
 pub use matrix_sdk_sqlite::{
-    EVENT_CACHE_STORE_DATABASE_NAME, MEDIA_STORE_DATABASE_NAME, STATE_STORE_DATABASE_NAME,
-    SqliteEventCacheStore, SqliteMediaStore, SqliteStateStore, SqliteStoreConfig, Synchronous,
+    EVENT_CACHE_STORE_DATABASE_NAME, MEDIA_STORE_DATABASE_NAME, PausedSqliteWrites,
+    STATE_STORE_DATABASE_NAME, SqliteEventCacheStore, SqliteMediaStore, SqliteStateStore,
+    SqliteStoreConfig, Synchronous, pause_sqlite_writes,
 };
 pub use media::Media;
 pub use media_metrics::{MediaMetrics, MediaType, MediaUsage};
