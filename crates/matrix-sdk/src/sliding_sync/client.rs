@@ -379,6 +379,8 @@ impl SlidingSyncResponseProcessor {
             Vec::new()
         };
 
+        self.client.inner.e2ee.encryption_syncs.send_replace(());
+
         Ok(())
     }
 

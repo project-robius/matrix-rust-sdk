@@ -19,6 +19,7 @@ use std::{
     sync::Arc,
 };
 
+pub use machine::ExpectedRoomKey;
 pub(crate) use machine::GossipMachine;
 use matrix_sdk_common::locks::RwLock as StdRwLock;
 use ruma::{

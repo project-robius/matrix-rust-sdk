@@ -80,6 +80,7 @@ use ruma::{
         MediaSource, ThumbnailInfo,
         member::{MembershipChange, OriginalSyncRoomMemberEvent},
     },
+    time::Instant,
 };
 #[cfg(feature = "experimental-send-custom-to-device")]
 use ruma::{
@@ -219,7 +220,14 @@ pub(crate) struct EncryptionData {
 
     /// The rooms whose events should be decrypted first, see
     /// [`Encryption::prioritize_rooms()`].
-    pub prioritized_rooms: watch::Sender<Vec<OwnedRoomId>>,
+    pub prioritized_rooms: StdMutex<Vec<OwnedRoomId>>,
+
+    /// Notifies once the encryption sync handled a response.
+    pub encryption_syncs: watch::Sender<()>,
+
+    /// When we last sent key requests outside of the encryption sync. This is
+    /// locked while we do that.
+    pub key_requests_sent_at: Mutex<Option<Instant>>,
 
     /// State for the dehydrated-devices manager (event channel, scheduled
     /// rotation task).
@@ -236,6 +244,8 @@ impl EncryptionData {
             backup_state: Default::default(),
             recovery_state: Default::default(),
             prioritized_rooms: Default::default(),
+            encryption_syncs: Default::default(),
+            key_requests_sent_at: Default::default(),
             #[cfg(feature = "unstable-msc3814")]
             dehydrated_devices_state: Default::default(),
         }
@@ -985,12 +995,21 @@ impl Client {
     }
 
     /// Request the room keys and secrets that we don't have from our other
-    /// devices.
+    /// devices, unless we already did so after the given time.
     ///
     /// The encryption sync does so as well, along with all other outgoing
     /// requests. Unlike those, these ones can be sent at any time.
     #[instrument(skip_all)]
-    pub(crate) async fn send_outgoing_key_requests(&self) -> Result<()> {
+    pub(crate) async fn send_outgoing_key_requests(&self, due_since: Instant) -> Result<()> {
+        // Many room keys can be missing at once. The first one of our callers sends
+        // the requests for all of them, so that there's nothing left for the others.
+        let mut sent_at = self.inner.e2ee.key_requests_sent_at.lock().await;
+
+        if sent_at.is_some_and(|sent_at| sent_at > due_since) {
+            return Ok(());
+        }
+        *sent_at = Some(Instant::now());
+
         let requests = self
             .olm_machine()
             .await
@@ -2075,12 +2094,12 @@ impl Encryption {
     /// whenever they change, so that the user doesn't have to wait for all the
     /// other rooms.
     pub fn prioritize_rooms(&self, room_ids: Vec<OwnedRoomId>) {
-        self.client.inner.e2ee.prioritized_rooms.send_replace(room_ids);
+        *self.client.inner.e2ee.prioritized_rooms.lock() = room_ids;
     }
 
     /// Get the rooms that were last passed to [`Self::prioritize_rooms()`].
     pub fn prioritized_rooms(&self) -> Vec<OwnedRoomId> {
-        self.client.inner.e2ee.prioritized_rooms.borrow().clone()
+        self.client.inner.e2ee.prioritized_rooms.lock().clone()
     }
 
     /// Get the backups manager of the client.

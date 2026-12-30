@@ -160,6 +160,7 @@ impl HttpClient {
                 )
                 .await?;
                 let (parts, body) = response.into_parts();
+                self.uses_http2.store(parts.version == http::Version::HTTP_2, Ordering::Relaxed);
                 let response: http::Response<&[u8]> = http::Response::from_parts(parts, &body);
                 R::try_from_http_response(response).map_err(HttpError::from)
             }
@@ -343,7 +344,10 @@ pub(super) async fn execute_request(
     };
 
     let response = client.execute(request).await?;
-    Ok(response_to_http_response(response, observer.recv).await?)
+    let version = response.version();
+    let mut response = response_to_http_response(response, observer.recv).await?;
+    *response.version_mut() = version;
+    Ok(response)
 }
 
 struct BytesChunks {

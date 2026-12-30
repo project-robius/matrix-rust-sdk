@@ -19,7 +19,7 @@ use std::{
     num::NonZeroUsize,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -89,6 +89,9 @@ pub struct HttpClient {
     pub(crate) request_config: RequestConfig,
     concurrent_request_semaphore: MaybeSemaphore,
     next_request_id: Arc<AtomicU64>,
+    /// Whether the last response came over HTTP/2, where all requests share a
+    /// connection. Unknown on Wasm.
+    pub(crate) uses_http2: Arc<AtomicBool>,
 }
 
 impl HttpClient {
@@ -100,6 +103,7 @@ impl HttpClient {
                 request_config.max_concurrent_requests,
             ),
             next_request_id: AtomicU64::new(0).into(),
+            uses_http2: Default::default(),
         }
     }
 

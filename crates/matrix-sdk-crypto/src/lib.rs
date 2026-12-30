@@ -95,7 +95,7 @@ pub use file_encryption::{
     AttachmentDecryptor, AttachmentEncryptor, DecryptorError, KeyExportError, MediaEncryptionInfo,
     decrypt_room_key_export, encrypt_room_key_export,
 };
-pub use gossiping::{GossipRequest, GossippedSecret};
+pub use gossiping::{ExpectedRoomKey, GossipRequest, GossippedSecret};
 pub use identities::{
     Device, DeviceData, LocalTrust, OtherUserIdentity, OtherUserIdentityData, OwnUserIdentity,
     OwnUserIdentityData, UserDevices, UserIdentity, UserIdentityData,

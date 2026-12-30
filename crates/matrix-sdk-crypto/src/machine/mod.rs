@@ -82,7 +82,7 @@ use crate::{
     OwnUserIdentityData, RoomEventDecryptionResult, SignatureError, TrustRequirement,
     backups::{BackupMachine, MegolmV1BackupKey},
     error::{EventError, MegolmError, MegolmResult, OlmError, OlmResult, SetRoomSettingsError},
-    gossiping::GossipMachine,
+    gossiping::{ExpectedRoomKey, GossipMachine},
     identities::{Device, IdentityManager, UserDevices, user::UserIdentity},
     olm::{
         Account, CrossSigningStatus, EncryptionSettings, IdentityKeys, InboundGroupSession,
@@ -625,34 +625,15 @@ impl OlmMachine {
         self.inner.key_request_machine.are_room_key_requests_enabled()
     }
 
-    /// Set how long to wait for a missing room key to arrive on its own before
-    /// it's requested from our other devices.
+    /// Let the machine know that a room key is likely to arrive soon, for example
+    /// because it's being downloaded from the server-side backup.
     ///
-    /// We wait longer than that while the homeserver might have more to-device
-    /// messages for us, or while [room keys are being downloaded], since the
-    /// missing one is likely among them.
-    ///
-    /// By default, missing room keys are requested right away, i.e. with the
-    /// next [`OlmMachine::outgoing_requests`].
+    /// If we need it to decrypt an event, it's not requested from our other
+    /// devices until the returned guard is dropped.
     ///
     /// See also [`OlmMachine::set_room_key_requests_enabled`].
-    ///
-    /// [room keys are being downloaded]: OlmMachine::set_is_downloading_room_keys
-    #[cfg(feature = "automatic-room-key-forwarding")]
-    pub fn set_room_key_request_delay(&self, delay: Duration) {
-        self.inner.key_request_machine.set_room_key_request_delay(delay)
-    }
-
-    /// Let the machine know whether room keys are being downloaded from the
-    /// server-side backup, so that it doesn't request the same ones from our
-    /// other devices.
-    ///
-    /// This only makes a difference if there's a [delay].
-    ///
-    /// [delay]: OlmMachine::set_room_key_request_delay
-    #[cfg(feature = "automatic-room-key-forwarding")]
-    pub fn set_is_downloading_room_keys(&self, is_downloading: bool) {
-        self.inner.key_request_machine.set_is_downloading_room_keys(is_downloading)
+    pub fn expect_room_key(&self, room_id: &RoomId, session_id: &str) -> ExpectedRoomKey {
+        self.inner.key_request_machine.expect_room_key(room_id, session_id)
     }
 
     /// Enable or disable room key forwarding.

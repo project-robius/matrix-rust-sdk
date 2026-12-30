@@ -53,6 +53,7 @@ use ruma::{
         secret::{request::SecretName, send::ToDeviceSecretSendEvent},
     },
     serde::Raw,
+    time::Instant,
 };
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 use tracing::{Span, error, info, instrument, trace, warn};
@@ -61,10 +62,13 @@ pub mod futures;
 pub(crate) mod types;
 
 use matrix_sdk_base::crypto::olm::ExportedRoomKey;
-pub use types::{BackupState, SingleDownloadsPause, UploadState};
+pub use types::{BackupState, UploadState};
 
-use self::{futures::WaitForSteadyState, types::DownloadedRoomKey};
-use crate::{Client, Error, Room, encryption::BackupDownloadStrategy};
+use self::{
+    futures::WaitForSteadyState,
+    types::{DownloadedRoomKey, FetchedRoomKey},
+};
+use crate::{Client, Error, Room, config::RequestConfig, encryption::BackupDownloadStrategy};
 
 /// The backups manager for the [`Client`].
 #[derive(Debug, Clone)]
@@ -516,28 +520,6 @@ impl Backups {
         Ok(olm_machine.store().load_backup_keys().await?)
     }
 
-    /// Pause the automatic downloads of single room keys until the returned
-    /// guard is dropped.
-    ///
-    /// With [`BackupDownloadStrategy::AfterDecryptionFailure`], every event
-    /// that can't be decrypted leads to the download of a single room key. If
-    /// many are missing, it's a lot faster to download all keys of each room
-    /// using [`Self::download_room_keys_for_room()`]. An app that's about to do
-    /// so can use this to avoid that the same room keys are downloaded twice,
-    /// and that they're requested from the user's other devices as well.
-    ///
-    /// Afterwards, only the room keys that are still missing are downloaded. The
-    /// rooms that the app
-    /// [prioritized](crate::encryption::Encryption::prioritize_rooms()) only
-    /// wait for a moment, so that the user doesn't have to wait until the room
-    /// keys of all rooms are there.
-    ///
-    /// If it takes long anyway, for example due to a slow connection, the app can
-    /// use [`SingleDownloadsPause::resume_single_downloads()`].
-    pub fn pause_single_downloads(&self) -> SingleDownloadsPause {
-        SingleDownloadsPause::new(&self.client.inner.e2ee.backup_state)
-    }
-
     /// Download a single room key from the server-side key backup.
     ///
     /// Returns `true` if we managed to download a room key, `false` or an error
@@ -548,40 +530,55 @@ impl Backups {
         room_id: &RoomId,
         session_id: &str,
     ) -> Result<bool, Error> {
+        match self.fetch_room_key(room_id, session_id, self.client.request_config()).await? {
+            Some(room_key) => {
+                self.import_fetched_room_key(room_key).await?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Whether any room keys are being downloaded because of events that we
+    /// weren't able to decrypt, see
+    /// [`BackupDownloadStrategy::AfterDecryptionFailure`]. This doesn't include
+    /// downloads that failed and are only waiting for another attempt.
+    ///
+    /// The user might be waiting for those. If an app downloads other room keys
+    /// using [`Self::download_room_keys_for_room()`], it should thus only do so
+    /// for a single room at a time in the meantime.
+    pub fn is_downloading_missing_room_keys(&self) -> bool {
+        self.client.inner.e2ee.backup_state.is_downloading_missing_room_keys()
+    }
+
+    /// Get a single room key from the server-side key backup, but don't import
+    /// it yet.
+    ///
+    /// Returns `None` if we don't have backups enabled.
+    pub(super) async fn fetch_room_key(
+        &self,
+        room_id: &RoomId,
+        session_id: &str,
+        request_config: RequestConfig,
+    ) -> Result<Option<FetchedRoomKey>, Error> {
         let backup_keys = self.load_backup_keys().await?;
 
-        if let Some(decryption_key) = backup_keys.decryption_key {
-            if let Some(version) = backup_keys.backup_version {
-                let request = get_backup_keys_for_session::v3::Request::new(
-                    version.clone(),
-                    room_id.to_owned(),
-                    session_id.to_owned(),
-                );
+        let Some(decryption_key) = backup_keys.decryption_key else { return Ok(None) };
+        let Some(version) = backup_keys.backup_version else { return Ok(None) };
 
-                // If the homeserver returns an error, requests are tried again for up to 15
-                // minutes. That only happens after a connection failure, too, if they have a
-                // limit, and nobody else would try this one again.
-                let mut request_config = self.client.request_config();
-                if request_config.retry_limit.is_none() {
-                    request_config = request_config.retry_limit(usize::MAX);
-                }
-                let response =
-                    self.client.send(request).with_request_config(request_config).await?;
+        let request = get_backup_keys_for_session::v3::Request::new(
+            version.clone(),
+            room_id.to_owned(),
+            session_id.to_owned(),
+        );
 
-                self.import_single_room_key(
-                    (room_id.to_owned(), session_id.to_owned(), response.key_data),
-                    &decryption_key,
-                    &version,
-                )
-                .await?;
+        let response = self.client.send(request).with_request_config(request_config).await?;
 
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        } else {
-            Ok(false)
-        }
+        Ok(Some(FetchedRoomKey {
+            room_key: (room_id.to_owned(), session_id.to_owned(), response.key_data),
+            decryption_key,
+            version,
+        }))
     }
 
     /// Set the state of the backup.
@@ -647,35 +644,29 @@ impl Backups {
         Ok(())
     }
 
-    /// Import a single room key, together with all others that we downloaded
-    /// during the previous import, since each import has to wait for the disk.
-    async fn import_single_room_key(
+    /// Import a single room key, together with all others that we fetched during
+    /// the previous import, since each import has to wait for the disk.
+    pub(super) async fn import_fetched_room_key(
         &self,
-        room_key: DownloadedRoomKey,
-        backup_decryption_key: &BackupDecryptionKey,
-        backup_version: &str,
+        FetchedRoomKey { room_key, decryption_key, version }: FetchedRoomKey,
     ) -> Result<(), Error> {
         let state = &self.client.inner.e2ee.backup_state;
-        let downloaded_keys = &state.downloaded_single_keys;
+        let fetched_keys = &state.fetched_room_keys;
 
-        downloaded_keys.lock().entry(backup_version.to_owned()).or_default().push(room_key);
+        fetched_keys.lock().entry(version.clone()).or_default().push(room_key);
 
-        let _guard = state.single_import_lock.lock().await;
+        let _guard = state.fetched_room_keys_import_lock.lock().await;
 
         // This is empty if somebody else already imported ours.
-        let room_keys = downloaded_keys.lock().get(backup_version).cloned().unwrap_or_default();
+        let room_keys = fetched_keys.lock().get(&version).cloned().unwrap_or_default();
         let count = room_keys.len();
 
         if count > 0 {
-            self.import_downloaded_room_keys(
-                room_keys.into_iter(),
-                backup_decryption_key,
-                backup_version,
-            )
-            .await?;
+            self.import_downloaded_room_keys(room_keys.into_iter(), &decryption_key, &version)
+                .await?;
 
             // If this failed, the ones that are waiting try it again.
-            if let Some(room_keys) = downloaded_keys.lock().get_mut(backup_version) {
+            if let Some(room_keys) = fetched_keys.lock().get_mut(&version) {
                 room_keys.drain(..count);
             }
         }
@@ -758,8 +749,11 @@ impl Backups {
         &self,
     ) -> Result<Option<get_latest_backup_info::v3::Response>, Error> {
         let request = get_latest_backup_info::v3::Request::new();
+        let sent_at = Instant::now();
+        let response = self.client.send(request).await;
+        *self.client.inner.e2ee.backup_state.response_time.lock() = sent_at.elapsed();
 
-        match self.client.send(request).await {
+        match response {
             Ok(r) => Ok(Some(r)),
             Err(e) => {
                 if let Some(kind) = e.client_api_error_kind() {
