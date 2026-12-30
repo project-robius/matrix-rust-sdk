@@ -1114,9 +1114,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 
         // Spawn a task so the save is uninterrupted by task cancellation.
         spawn(async move {
-            for event in events {
-                store.save_event(&room_id, event).await?;
-            }
+            store.save_events(&room_id, events).await?;
             super::Result::Ok(())
         })
         .await

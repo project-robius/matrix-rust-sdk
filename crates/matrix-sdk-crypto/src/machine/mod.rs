@@ -82,7 +82,7 @@ use crate::{
     OwnUserIdentityData, RoomEventDecryptionResult, SignatureError, TrustRequirement,
     backups::{BackupMachine, MegolmV1BackupKey},
     error::{EventError, MegolmError, MegolmResult, OlmError, OlmResult, SetRoomSettingsError},
-    gossiping::GossipMachine,
+    gossiping::{ExpectedRoomKey, GossipMachine},
     identities::{Device, IdentityManager, UserDevices, user::UserIdentity},
     olm::{
         Account, CrossSigningStatus, EncryptionSettings, IdentityKeys, InboundGroupSession,
@@ -625,6 +625,17 @@ impl OlmMachine {
         self.inner.key_request_machine.are_room_key_requests_enabled()
     }
 
+    /// Let the machine know that a room key is likely to arrive soon, for example
+    /// because it's being downloaded from the server-side backup.
+    ///
+    /// If we need it to decrypt an event, it's not requested from our other
+    /// devices until the returned guard is dropped.
+    ///
+    /// See also [`OlmMachine::set_room_key_requests_enabled`].
+    pub fn expect_room_key(&self, room_id: &RoomId, session_id: &str) -> ExpectedRoomKey {
+        self.inner.key_request_machine.expect_room_key(room_id, session_id)
+    }
+
     /// Enable or disable room key forwarding.
     ///
     /// If room key forwarding is enabled, we will automatically reply to
@@ -688,6 +699,19 @@ impl OlmMachine {
         }
 
         Ok(requests)
+    }
+
+    /// Get only those [outgoing requests] that ask our other devices for room
+    /// keys and secrets that we don't have.
+    ///
+    /// There must never be two calls at the same time that send out all of the
+    /// outgoing requests, since both would upload the same one-time keys. In
+    /// contrast, these requests don't depend on the state of our account, and it
+    /// doesn't matter if they're sent out twice.
+    ///
+    /// [outgoing requests]: OlmMachine::outgoing_requests
+    pub async fn outgoing_key_requests(&self) -> StoreResult<Vec<OutgoingRequest>> {
+        self.inner.key_request_machine.outgoing_key_requests().await
     }
 
     /// Generate an "out-of-band" key query request for the given set of users.
@@ -1924,6 +1948,11 @@ impl OlmMachine {
         decryption_settings: &DecryptionSettings,
         is_missing_count_zero: bool,
     ) -> OlmResult<(Vec<ProcessedToDeviceEvent>, Vec<RoomKeyInfo>)> {
+        #[cfg(feature = "automatic-room-key-forwarding")]
+        let num_to_device_events = sync_changes.to_device_events.len();
+        #[cfg(feature = "automatic-room-key-forwarding")]
+        self.inner.key_request_machine.on_sync_response_received(num_to_device_events);
+
         let mut store_transaction = self.inner.store.transaction().await;
 
         {
@@ -1946,6 +1975,9 @@ impl OlmMachine {
 
         self.store().save_changes(changes).await?;
         store_transaction.commit().await?;
+
+        #[cfg(feature = "automatic-room-key-forwarding")]
+        self.inner.key_request_machine.on_sync_response_handled(num_to_device_events);
 
         Ok((events, room_key_updates))
     }

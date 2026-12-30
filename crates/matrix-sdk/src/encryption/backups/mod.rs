@@ -20,7 +20,10 @@
 //!
 //! [1]: https://spec.matrix.org/unstable/client-server-api/#server-side-key-backups
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use futures_core::Stream;
 use futures_util::StreamExt;
@@ -29,7 +32,7 @@ use matrix_sdk_base::crypto::types::events::room::encrypted::EncryptedEvent;
 use matrix_sdk_base::crypto::{
     OlmMachine, RoomKeyImportResult,
     backups::MegolmV1BackupKey,
-    store::types::BackupDecryptionKey,
+    store::types::{BackupDecryptionKey, BackupKeys},
     types::{RoomKeyBackupInfo, requests::KeysBackupRequest},
 };
 #[cfg(feature = "experimental-push-secrets")]
@@ -50,6 +53,7 @@ use ruma::{
         secret::{request::SecretName, send::ToDeviceSecretSendEvent},
     },
     serde::Raw,
+    time::Instant,
 };
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 use tracing::{Span, error, info, instrument, trace, warn};
@@ -60,8 +64,11 @@ pub(crate) mod types;
 use matrix_sdk_base::crypto::olm::ExportedRoomKey;
 pub use types::{BackupState, UploadState};
 
-use self::futures::WaitForSteadyState;
-use crate::{Client, Error, Room, encryption::BackupDownloadStrategy};
+use self::{
+    futures::WaitForSteadyState,
+    types::{DownloadedRoomKey, FetchedRoomKey},
+};
+use crate::{Client, Error, Room, config::RequestConfig, encryption::BackupDownloadStrategy};
 
 /// The backups manager for the [`Client`].
 #[derive(Debug, Clone)]
@@ -469,17 +476,25 @@ impl Backups {
     /// Download all room keys for a certain room from the server-side key
     /// backup.
     pub async fn download_room_keys_for_room(&self, room_id: &RoomId) -> Result<(), Error> {
-        let olm_machine = self.client.olm_machine().await;
-        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+        /// The download gets at least this much time, since there can be lots of
+        /// room keys, and several rooms might share a slow connection.
+        const MIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-        let backup_keys = olm_machine.store().load_backup_keys().await?;
+        let backup_keys = self.load_backup_keys().await?;
 
         if let Some(decryption_key) = backup_keys.decryption_key
             && let Some(version) = backup_keys.backup_version
         {
             let request =
                 get_backup_keys_for_room::v3::Request::new(version.clone(), room_id.to_owned());
-            let response = self.client.send(request).await?;
+
+            let request_config = self.client.request_config();
+            let timeout = request_config.timeout.map(|timeout| timeout.max(MIN_TIMEOUT));
+            let response = self
+                .client
+                .send(request)
+                .with_request_config(request_config.timeout(timeout))
+                .await?;
 
             // Transform response to standard format (map of room ID -> room
             // key).
@@ -488,11 +503,21 @@ impl Backups {
                 RoomKeyBackup::new(response.sessions),
             )]));
 
-            self.handle_downloaded_room_keys(response, decryption_key, &version, olm_machine)
-                .await?;
+            self.handle_downloaded_room_keys(response, decryption_key, &version).await?;
         }
 
         Ok(())
+    }
+
+    /// Load what we need to download room keys from the backup.
+    ///
+    /// This doesn't hold on to the [`OlmMachine`], since that would keep it from
+    /// being replaced, and a download may take a while.
+    async fn load_backup_keys(&self) -> Result<BackupKeys, Error> {
+        let olm_machine = self.client.olm_machine().await;
+        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+
+        Ok(olm_machine.store().load_backup_keys().await?)
     }
 
     /// Download a single room key from the server-side key backup.
@@ -505,40 +530,55 @@ impl Backups {
         room_id: &RoomId,
         session_id: &str,
     ) -> Result<bool, Error> {
-        let olm_machine = self.client.olm_machine().await;
-        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
-
-        let backup_keys = olm_machine.store().load_backup_keys().await?;
-
-        if let Some(decryption_key) = backup_keys.decryption_key {
-            if let Some(version) = backup_keys.backup_version {
-                let request = get_backup_keys_for_session::v3::Request::new(
-                    version.clone(),
-                    room_id.to_owned(),
-                    session_id.to_owned(),
-                );
-                let response = self.client.send(request).await?;
-
-                // Transform response to standard format (map of room ID -> room
-                // key).
-                let response = get_backup_keys::v3::Response::new(BTreeMap::from([(
-                    room_id.to_owned(),
-                    RoomKeyBackup::new(BTreeMap::from([(
-                        session_id.to_owned(),
-                        response.key_data,
-                    )])),
-                )]));
-
-                self.handle_downloaded_room_keys(response, decryption_key, &version, olm_machine)
-                    .await?;
-
+        match self.fetch_room_key(room_id, session_id, self.client.request_config()).await? {
+            Some(room_key) => {
+                self.import_fetched_room_key(room_key).await?;
                 Ok(true)
-            } else {
-                Ok(false)
             }
-        } else {
-            Ok(false)
+            None => Ok(false),
         }
+    }
+
+    /// Whether any room keys are being downloaded because of events that we
+    /// weren't able to decrypt, see
+    /// [`BackupDownloadStrategy::AfterDecryptionFailure`]. This doesn't include
+    /// downloads that failed and are only waiting for another attempt.
+    ///
+    /// The user might be waiting for those. If an app downloads other room keys
+    /// using [`Self::download_room_keys_for_room()`], it should thus only do so
+    /// for a single room at a time in the meantime.
+    pub fn is_downloading_missing_room_keys(&self) -> bool {
+        self.client.inner.e2ee.backup_state.is_downloading_missing_room_keys()
+    }
+
+    /// Get a single room key from the server-side key backup, but don't import
+    /// it yet.
+    ///
+    /// Returns `None` if we don't have backups enabled.
+    pub(super) async fn fetch_room_key(
+        &self,
+        room_id: &RoomId,
+        session_id: &str,
+        request_config: RequestConfig,
+    ) -> Result<Option<FetchedRoomKey>, Error> {
+        let backup_keys = self.load_backup_keys().await?;
+
+        let Some(decryption_key) = backup_keys.decryption_key else { return Ok(None) };
+        let Some(version) = backup_keys.backup_version else { return Ok(None) };
+
+        let request = get_backup_keys_for_session::v3::Request::new(
+            version.clone(),
+            room_id.to_owned(),
+            session_id.to_owned(),
+        );
+
+        let response = self.client.send(request).with_request_config(request_config).await?;
+
+        Ok(Some(FetchedRoomKey {
+            room_key: (room_id.to_owned(), session_id.to_owned(), response.key_data),
+            decryption_key,
+            version,
+        }))
     }
 
     /// Set the state of the backup.
@@ -573,42 +613,104 @@ impl Backups {
         backed_up_keys: get_backup_keys::v3::Response,
         backup_decryption_key: BackupDecryptionKey,
         backup_version: &str,
-        olm_machine: &OlmMachine,
+    ) -> Result<(), Error> {
+        /// How many room keys we decrypt and import at once, since this takes a
+        /// lot more memory than the downloaded ones.
+        const MAX_ROOM_KEYS_PER_IMPORT: usize = 5000;
+
+        let mut room_keys = backed_up_keys
+            .rooms
+            .into_iter()
+            .flat_map(|(room_id, room_keys)| {
+                room_keys
+                    .sessions
+                    .into_iter()
+                    .map(move |(session_id, room_key)| (room_id.clone(), session_id, room_key))
+            })
+            .peekable();
+
+        while room_keys.peek().is_some() {
+            // For the same reason, other downloads have to wait for their turn.
+            let _guard = self.client.inner.e2ee.backup_state.import_lock.lock().await;
+
+            self.import_downloaded_room_keys(
+                room_keys.by_ref().take(MAX_ROOM_KEYS_PER_IMPORT),
+                &backup_decryption_key,
+                backup_version,
+            )
+            .await?;
+        }
+
+        Ok(())
+    }
+
+    /// Import a single room key, together with all others that we fetched during
+    /// the previous import, since each import has to wait for the disk.
+    pub(super) async fn import_fetched_room_key(
+        &self,
+        FetchedRoomKey { room_key, decryption_key, version }: FetchedRoomKey,
+    ) -> Result<(), Error> {
+        let state = &self.client.inner.e2ee.backup_state;
+        let fetched_keys = &state.fetched_room_keys;
+
+        fetched_keys.lock().entry(version.clone()).or_default().push(room_key);
+
+        let _guard = state.fetched_room_keys_import_lock.lock().await;
+
+        // This is empty if somebody else already imported ours.
+        let room_keys = fetched_keys.lock().get(&version).cloned().unwrap_or_default();
+        let count = room_keys.len();
+
+        if count > 0 {
+            self.import_downloaded_room_keys(room_keys.into_iter(), &decryption_key, &version)
+                .await?;
+
+            // If this failed, the ones that are waiting try it again.
+            if let Some(room_keys) = fetched_keys.lock().get_mut(&version) {
+                room_keys.drain(..count);
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn import_downloaded_room_keys(
+        &self,
+        room_keys: impl Iterator<Item = DownloadedRoomKey>,
+        backup_decryption_key: &BackupDecryptionKey,
+        backup_version: &str,
     ) -> Result<(), Error> {
         let mut decrypted_room_keys: Vec<_> = Vec::new();
 
-        for (room_id, room_keys) in backed_up_keys.rooms {
-            for (session_id, room_key) in room_keys.sessions {
-                let room_key = match room_key.deserialize() {
-                    Ok(k) => k,
-                    Err(e) => {
-                        warn!(
-                            "Couldn't deserialize a room key we downloaded from backups, session \
-                             ID: {session_id}, error: {e:?}"
-                        );
-                        continue;
-                    }
-                };
+        for (room_id, session_id, room_key) in room_keys {
+            let room_key = match room_key.deserialize() {
+                Ok(k) => k,
+                Err(e) => {
+                    warn!(
+                        "Couldn't deserialize a room key we downloaded from backups, session \
+                         ID: {session_id}, error: {e:?}"
+                    );
+                    continue;
+                }
+            };
 
-                let room_key =
-                    match backup_decryption_key.decrypt_session_data(room_key.session_data) {
-                        Ok(k) => k,
-                        Err(e) => {
-                            warn!(
-                                "Couldn't decrypt a room key we downloaded from backups, session \
-                                 ID: {session_id}, error: {e:?}"
-                            );
-                            continue;
-                        }
-                    };
+            let room_key = match backup_decryption_key.decrypt_session_data(room_key.session_data) {
+                Ok(k) => k,
+                Err(e) => {
+                    warn!(
+                        "Couldn't decrypt a room key we downloaded from backups, session \
+                         ID: {session_id}, error: {e:?}"
+                    );
+                    continue;
+                }
+            };
 
-                decrypted_room_keys.push(ExportedRoomKey::from_backed_up_room_key(
-                    room_id.to_owned(),
-                    session_id,
-                    room_key,
-                ));
-            }
+            decrypted_room_keys
+                .push(ExportedRoomKey::from_backed_up_room_key(room_id, session_id, room_key));
         }
+
+        let olm_machine = self.client.olm_machine().await;
+        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
 
         let result = olm_machine
             .store()
@@ -631,10 +733,7 @@ impl Backups {
         let request = get_backup_keys::v3::Request::new(version.clone());
         let response = self.client.send(request).await?;
 
-        let olm_machine = self.client.olm_machine().await;
-        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
-
-        self.handle_downloaded_room_keys(response, decryption_key, &version, olm_machine).await?;
+        self.handle_downloaded_room_keys(response, decryption_key, &version).await?;
 
         Ok(())
     }
@@ -650,8 +749,11 @@ impl Backups {
         &self,
     ) -> Result<Option<get_latest_backup_info::v3::Response>, Error> {
         let request = get_latest_backup_info::v3::Request::new();
+        let sent_at = Instant::now();
+        let response = self.client.send(request).await;
+        *self.client.inner.e2ee.backup_state.response_time.lock() = sent_at.elapsed();
 
-        match self.client.send(request).await {
+        match response {
             Ok(r) => Ok(Some(r)),
             Err(e) => {
                 if let Some(kind) = e.client_api_error_kind() {

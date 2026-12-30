@@ -13,12 +13,18 @@
 // limitations under the License.
 
 use std::{
+    collections::BTreeMap,
     sync::{Arc, RwLock},
     time::Duration,
 };
 
-use matrix_sdk_base::crypto::{RoomKeyImportResult, store::types::RoomKeyCounts};
-use tokio::sync::broadcast;
+use matrix_sdk_base::crypto::{
+    RoomKeyImportResult,
+    store::types::{BackupDecryptionKey, RoomKeyCounts},
+};
+use matrix_sdk_common::locks::Mutex as StdMutex;
+use ruma::{OwnedRoomId, api::client::backup::KeyBackupData, serde::Raw};
+use tokio::sync::{Mutex, Semaphore, broadcast};
 
 use crate::utils::ChannelObservable;
 #[cfg(doc)]
@@ -48,11 +54,46 @@ pub enum UploadState {
     Done,
 }
 
+/// The room, the session ID, and the encrypted data of a room key that we
+/// downloaded.
+pub(super) type DownloadedRoomKey = (OwnedRoomId, String, Raw<KeyBackupData>);
+
+/// A single room key that we got from the backup, but didn't import yet.
+pub(in crate::encryption) struct FetchedRoomKey {
+    pub(super) room_key: DownloadedRoomKey,
+    pub(super) decryption_key: BackupDecryptionKey,
+    pub(super) version: String,
+}
+
 pub(crate) struct BackupClientState {
     pub(super) upload_delay: Arc<RwLock<Duration>>,
     pub(crate) upload_progress: ChannelObservable<UploadState>,
     pub(super) global_state: ChannelObservable<BackupState>,
     pub(super) room_keys_broadcaster: broadcast::Sender<RoomKeyImportResult>,
+
+    /// Held while we import many downloaded room keys, so that only one
+    /// download at a time does that.
+    pub(super) import_lock: Mutex<()>,
+
+    /// The single room keys that we got from each version of the backup, but
+    /// didn't import yet.
+    pub(super) fetched_room_keys: StdMutex<BTreeMap<String, Vec<DownloadedRoomKey>>>,
+
+    /// Held while we import those.
+    pub(super) fetched_room_keys_import_lock: Mutex<()>,
+
+    /// Limits how many missing room keys we download at the same time, see
+    /// [`Self::permits_per_download()`].
+    pub(in crate::encryption) missing_room_key_permits: Arc<Semaphore>,
+
+    /// How long the homeserver took to answer when we last asked it for the
+    /// current version of the backup.
+    pub(super) response_time: StdMutex<Duration>,
+
+    /// Each download of a missing room key holds on to this, from when we
+    /// noticed that it's missing until it's imported, or until the first
+    /// attempt failed.
+    pub(in crate::encryption) missing_room_key_downloads: Arc<()>,
 
     /// Whether a key storage backup exists on the server, as far as we know.
     ///
@@ -82,9 +123,35 @@ impl BackupClientState {
     pub(crate) fn clear_backup_exists_on_server(&self) {
         *self.backup_exists_on_server.write().unwrap() = None;
     }
+
+    pub(super) fn is_downloading_missing_room_keys(&self) -> bool {
+        Arc::strong_count(&self.missing_room_key_downloads) > 1
+    }
+
+    /// How many of the [`Self::missing_room_key_permits`] the download of a
+    /// missing room key needs.
+    pub(in crate::encryption) fn permits_per_download(&self, uses_http2: bool) -> u32 {
+        if uses_http2 {
+            // All downloads share a connection. Homeservers accept up to 256 requests at a
+            // time over it, and we send a few more than that.
+            return 7;
+        }
+
+        // Each download needs its own connection, and setting that up transfers several
+        // times more data than the room key itself. The sooner the homeserver answers,
+        // the sooner we can use a connection again, and the fewer of them we need: this
+        // lets us start two downloads per millisecond.
+        let response_time = self.response_time.lock().as_millis().max(1);
+        u32::try_from(1000 / response_time).unwrap_or(u32::MAX).clamp(1, 20)
+    }
 }
 
 const DEFAULT_BACKUP_UPLOAD_DELAY: Duration = Duration::from_millis(100);
+
+/// How many missing room keys we download at the same time, if the homeserver is
+/// slow or far away. All others wait here, so that the ones for the rooms that
+/// the user looks at can go first.
+const MAX_MISSING_ROOM_KEY_DOWNLOADS: usize = 2000;
 
 impl Default for BackupClientState {
     fn default() -> Self {
@@ -93,6 +160,13 @@ impl Default for BackupClientState {
             upload_progress: ChannelObservable::new(UploadState::Idle),
             global_state: Default::default(),
             room_keys_broadcaster: broadcast::Sender::new(100),
+            import_lock: Default::default(),
+            fetched_room_keys: Default::default(),
+            fetched_room_keys_import_lock: Default::default(),
+            missing_room_key_permits: Arc::new(Semaphore::new(MAX_MISSING_ROOM_KEY_DOWNLOADS)),
+            // As long as we don't know it, expect the worst.
+            response_time: StdMutex::new(Duration::from_secs(1)),
+            missing_room_key_downloads: Default::default(),
             backup_exists_on_server: RwLock::new(None),
         }
     }

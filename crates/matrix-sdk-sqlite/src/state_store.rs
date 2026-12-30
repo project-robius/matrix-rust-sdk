@@ -39,10 +39,7 @@ use ruma::{
 };
 use rusqlite::{OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
-use tokio::{
-    fs,
-    sync::{Mutex, OwnedMutexGuard},
-};
+use tokio::{fs, sync::OwnedMutexGuard};
 use tracing::{debug, instrument, warn};
 
 use crate::{
@@ -52,6 +49,7 @@ use crate::{
         SqliteConnectionsInner,
     },
     error::{Error, Result},
+    pause,
     utils::{
         EncryptableStore, Key, SqliteAsyncConnExt, SqliteKeyValueStoreAsyncConnExt,
         SqliteKeyValueStoreConnExt, SqliteTransactionExt,
@@ -124,6 +122,8 @@ impl SqliteStateStore {
 
     /// Open the SQLite-based state store with the config open config.
     pub async fn open_with_config(config: &SqliteStoreConfig) -> Result<Self, OpenStoreError> {
+        let _resumed = pause::wait_until_resumed().await;
+
         fs::create_dir_all(&config.path).await.map_err(OpenStoreError::CreateDir)?;
 
         let pool = config.build_pool_of_connections(DATABASE_NAME)?;
@@ -166,11 +166,7 @@ impl SqliteStateStore {
         let this = Self {
             store_cipher,
             connections: Arc::new(
-                SqliteConnections::new(SqliteConnectionsInner {
-                    pool,
-                    write_connection: Arc::new(Mutex::new(conn)),
-                })
-                .await,
+                SqliteConnections::new(SqliteConnectionsInner::new(pool, conn)).await,
             ),
             db_path,
             pool_config,
@@ -3403,7 +3399,7 @@ mod migration_tests {
     use serde::{Deserialize, Serialize};
     use serde_json::json;
     use tempfile::{TempDir, tempdir};
-    use tokio::{fs, sync::Mutex};
+    use tokio::fs;
     use zeroize::Zeroizing;
 
     use super::{DATABASE_NAME, SqliteStateStore, init, keys};
@@ -3441,10 +3437,9 @@ mod migration_tests {
         let this = SqliteStateStore {
             store_cipher,
             connections: Arc::new(
-                connection::SqliteConnections::new(connection::SqliteConnectionsInner {
-                    pool,
-                    write_connection: Arc::new(Mutex::new(conn)),
-                })
+                connection::SqliteConnections::new(connection::SqliteConnectionsInner::new(
+                    pool, conn,
+                ))
                 .await,
             ),
             db_path,

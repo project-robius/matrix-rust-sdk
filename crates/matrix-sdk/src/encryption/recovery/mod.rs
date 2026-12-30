@@ -512,7 +512,12 @@ impl Recovery {
             self.client.encryption().secret_storage().open_secret_store(recovery_key).await?;
 
         store.import_secrets().await?;
-        self.update_recovery_state().await?;
+
+        // We just opened the secret store, so there's no need to ask the homeserver
+        // whether it exists. That could take a while, since we now also download the
+        // missing room keys.
+        let new_state = self.check_known_secrets().await?;
+        self.set_recovery_state(new_state);
 
         Ok(())
     }
@@ -700,26 +705,35 @@ impl Recovery {
     }
 
     async fn check_recovery_state(&self) -> Result<RecoveryState> {
-        Ok(if self.client.encryption().secret_storage().is_enabled().await? {
-            if self.all_known_secrets_available().await? {
-                RecoveryState::Enabled
-            } else {
-                RecoveryState::Incomplete
-            }
+        if self.client.encryption().secret_storage().is_enabled().await? {
+            self.check_known_secrets().await
         } else {
-            RecoveryState::Disabled
+            Ok(RecoveryState::Disabled)
+        }
+    }
+
+    /// Get the recovery state, given that secret storage is enabled.
+    async fn check_known_secrets(&self) -> Result<RecoveryState> {
+        Ok(if self.all_known_secrets_available().await? {
+            RecoveryState::Enabled
+        } else {
+            RecoveryState::Incomplete
         })
     }
 
     async fn update_recovery_state(&self) -> Result<()> {
         let new_state = self.check_recovery_state().await?;
+        self.set_recovery_state(new_state);
+
+        Ok(())
+    }
+
+    fn set_recovery_state(&self, new_state: RecoveryState) {
         let old_state = self.client.inner.e2ee.recovery_state.set(new_state);
 
         if new_state != old_state {
             info!("Recovery state changed from {old_state:?} to {new_state:?}");
         }
-
-        Ok(())
     }
 
     async fn update_recovery_state_no_fail(&self) {

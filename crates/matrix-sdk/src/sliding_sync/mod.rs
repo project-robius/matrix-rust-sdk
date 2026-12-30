@@ -472,6 +472,11 @@ impl SlidingSync {
         debug!(previous_pos = position.pos, new_pos = pos, "Updating `pos`");
 
         position.pos = pos;
+        position.has_more_to_device_messages =
+            sliding_sync_response.extensions.to_device.is_some_and(|to_device| {
+                let limit = self.inner.extensions.to_device.limit.map_or(100, u64::from);
+                to_device.events.len() as u64 >= limit
+            });
 
         Ok(update_summary)
     }
@@ -571,6 +576,9 @@ impl SlidingSync {
         // The `timeout` query is necessary when all lists require it. Please
         // see [`SlidingSyncList::requires_timeout`].
         let timeout = match timeout {
+            // Synapse would wait for new events, and only then send the to-device messages
+            // that it already has.
+            _ if position_guard.has_more_to_device_messages => None,
             PollTimeout::None => None,
             PollTimeout::Some(timeout) => Some(Duration::from_secs(timeout.into())),
             PollTimeout::Default => Some(self.inner.poll_timeout),
@@ -819,6 +827,12 @@ impl SlidingSync {
 
                         match internal_message {
                             Err(_) | Ok(SyncLoopStop) => {
+                                // Handling a response can't be cancelled, and holds the
+                                // `position` lock until everything is saved. Wait for that,
+                                // so nothing goes on behind the caller's back once the
+                                // stream has ended.
+                                drop(self.inner.position.lock().await);
+
                                 break;
                             }
 
@@ -1046,6 +1060,10 @@ pub(super) struct SlidingSyncPositionMarkers {
     /// An ephemeral position in the current stream, as received from the
     /// previous `/sync` response, or `None` for the first request.
     pos: Option<String>,
+
+    /// Whether more to-device messages are probably waiting on the homeserver,
+    /// since the previous `/sync` response had as many as it can have.
+    has_more_to_device_messages: bool,
 }
 
 /// A summary of the updates received after a sync (like in
@@ -3420,7 +3438,6 @@ mod tests {
         /// here, as long as the stores aren't closed under the response
         /// handling.
         #[async_test]
-        #[ignore = "`stop_sync` doesn't wait for the response handling, see #7302"]
         async fn test_pause_after_stop_sync_lets_the_response_handling_finish() -> Result<()> {
             let room_a = room_id!("!a:example.org");
             let room_b = room_id!("!b:example.org");

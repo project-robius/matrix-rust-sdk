@@ -39,6 +39,7 @@ use crate::{
     RuntimeConfig,
     connection::{self, Pool, SqliteConnections},
     error::{Error, Result},
+    pause,
     utils::SqliteAsyncConnExt as _,
 };
 
@@ -148,6 +149,7 @@ pub(crate) async fn compact_store(
     runtime_config: RuntimeConfig,
     label: &str,
 ) -> Result<()> {
+    let _resumed = pause::wait_until_resumed().await;
     let mut guard = connections.lock().await;
 
     // Don't reopen a store that was closed on purpose.
