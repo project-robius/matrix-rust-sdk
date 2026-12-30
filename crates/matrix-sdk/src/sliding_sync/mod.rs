@@ -819,6 +819,12 @@ impl SlidingSync {
 
                         match internal_message {
                             Err(_) | Ok(SyncLoopStop) => {
+                                // Handling a response can't be cancelled, and holds the
+                                // `position` lock until everything is saved. Wait for that,
+                                // so nothing goes on behind the caller's back once the
+                                // stream has ended.
+                                drop(self.inner.position.lock().await);
+
                                 break;
                             }
 
@@ -3420,7 +3426,6 @@ mod tests {
         /// here, as long as the stores aren't closed under the response
         /// handling.
         #[async_test]
-        #[ignore = "`stop_sync` doesn't wait for the response handling, see #7302"]
         async fn test_pause_after_stop_sync_lets_the_response_handling_finish() -> Result<()> {
             let room_a = room_id!("!a:example.org");
             let room_b = room_id!("!b:example.org");
