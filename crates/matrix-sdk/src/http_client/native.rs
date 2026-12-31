@@ -157,7 +157,7 @@ impl HttpClient {
             let observer = observer.clone();
             async {
                 let response = send_request_inner(
-                    &self.inner,
+                    &self.raw(),
                     &request,
                     config.timeout,
                     &retry_count,
@@ -195,7 +195,25 @@ impl HttpClient {
         request_config: RequestConfig,
     ) -> Result<Self, HttpError> {
         settings.apply_timeouts(&request_config);
-        Ok(Self::new(settings.make_client()?, request_config))
+        let mut http_client = Self::new(settings.make_client()?, request_config);
+        http_client.settings = Some(Arc::new(settings));
+        Ok(http_client)
+    }
+
+    /// Send all further requests over new connections.
+    ///
+    /// Call this if the open connections are likely dead, e.g., after the
+    /// device slept. It can take the HTTP client a while to notice that, and
+    /// until then, it would still use them for new requests. Requests that were
+    /// already sent stay on their connection.
+    ///
+    /// This does nothing for a custom client, see
+    /// [`ClientBuilder::http_client()`][crate::ClientBuilder::http_client].
+    pub fn renew_connections(&self) -> Result<(), HttpError> {
+        if let Some(settings) = &self.settings {
+            *self.inner.write().unwrap() = settings.make_client()?;
+        }
+        Ok(())
     }
 }
 

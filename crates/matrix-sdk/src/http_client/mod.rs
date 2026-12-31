@@ -18,7 +18,7 @@ use std::{
     fmt::Debug,
     num::NonZeroUsize,
     sync::{
-        Arc,
+        Arc, RwLock as StdRwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -85,7 +85,12 @@ impl MaybeSemaphore {
 /// of a [`RequestConfig`].
 #[derive(Clone, Debug)]
 pub struct HttpClient {
-    pub(crate) inner: reqwest::Client,
+    /// All clones share it, so [`Self::renew_connections()`] affects each of
+    /// them.
+    inner: Arc<StdRwLock<reqwest::Client>>,
+    /// What `inner` was built with, unless it's a custom client.
+    #[cfg(not(target_family = "wasm"))]
+    settings: Option<Arc<HttpSettings>>,
     pub(crate) request_config: RequestConfig,
     concurrent_request_semaphore: MaybeSemaphore,
     next_request_id: Arc<AtomicU64>,
@@ -97,7 +102,9 @@ pub struct HttpClient {
 impl HttpClient {
     pub(crate) fn new(inner: reqwest::Client, request_config: RequestConfig) -> Self {
         HttpClient {
-            inner,
+            inner: Arc::new(StdRwLock::new(inner)),
+            #[cfg(not(target_family = "wasm"))]
+            settings: None,
             request_config,
             concurrent_request_semaphore: MaybeSemaphore::new(
                 request_config.max_concurrent_requests,
@@ -108,8 +115,10 @@ impl HttpClient {
     }
 
     /// The underlying [`reqwest::Client`].
-    pub fn raw(&self) -> &reqwest::Client {
-        &self.inner
+    ///
+    /// Don't keep it for later, since `renew_connections()` replaces it.
+    pub fn raw(&self) -> reqwest::Client {
+        self.inner.read().unwrap().clone()
     }
 
     fn get_request_id(&self) -> String {

@@ -740,18 +740,13 @@ impl ClientBuilder {
             client
         };
 
-        let http_client = HttpClient::new(
-            #[cfg_attr(target_family = "wasm", allow(clippy::infallible_destructuring_match))]
-            match self.http_cfg.unwrap_or_default() {
-                #[cfg(not(target_family = "wasm"))]
-                HttpConfig::Settings(mut settings) => {
-                    settings.apply_timeouts(&self.request_config);
-                    settings.make_client()?
-                }
-                HttpConfig::Custom(c) => c,
-            },
-            self.request_config,
-        );
+        let http_client = match self.http_cfg.unwrap_or_default() {
+            #[cfg(not(target_family = "wasm"))]
+            HttpConfig::Settings(settings) => {
+                HttpClient::with_settings(settings, self.request_config)?
+            }
+            HttpConfig::Custom(c) => HttpClient::new(c, self.request_config),
+        };
 
         #[allow(unused_variables)]
         let HomeserverDiscoveryResult { server, homeserver, supported_versions, well_known } =
