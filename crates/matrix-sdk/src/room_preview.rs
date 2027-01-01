@@ -49,6 +49,12 @@ pub struct RoomPreview {
     /// The room's topic, if set.
     pub topic: Option<String>,
 
+    /// The unsanitized HTML version of the room's topic, if it has one.
+    ///
+    /// Most servers only tell us the plain text of a topic, so this is usually
+    /// only set if the room is known to the client.
+    pub topic_html: Option<String>,
+
     /// The MXC URI to the room's avatar, if set.
     pub avatar_url: Option<OwnedMxcUri>,
 
@@ -98,6 +104,7 @@ impl RoomPreview {
             canonical_alias: room_info.canonical_alias().map(ToOwned::to_owned),
             name: computed_display_name.or_else(|| room_info.name().map(ToOwned::to_owned)),
             topic: room_info.topic().map(ToOwned::to_owned),
+            topic_html: room_info.topic_html().map(ToOwned::to_owned),
             avatar_url: room_info.avatar_url().map(ToOwned::to_owned),
             room_type: room_info.room_type().cloned(),
             join_rule: room_info.join_rule().cloned().map(Into::into),
@@ -275,11 +282,16 @@ impl RoomPreview {
 
         let summary = response.summary;
 
+        let topic_html = cached_room
+            .filter(|room| room.topic() == summary.topic)
+            .and_then(|room| room.topic_html());
+
         Ok(RoomPreview {
             room_id,
             canonical_alias: summary.canonical_alias,
             name: summary.name,
             topic: summary.topic,
+            topic_html,
             avatar_url: summary.avatar_url,
             num_joined_members: summary.num_joined_members.into(),
             num_active_members,
@@ -363,6 +375,7 @@ async fn search_for_room_preview_in_room_directory(
             canonical_alias: room_description.alias,
             name: room_description.name,
             topic: room_description.topic,
+            topic_html: None,
             avatar_url: room_description.avatar_url,
             num_joined_members: room_description.joined_members,
             num_active_members: None,

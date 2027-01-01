@@ -1155,6 +1155,14 @@ impl RoomInfo {
         self.base_info.topic.as_ref()?.content.topic.as_deref()
     }
 
+    /// Returns the HTML version of this room's topic, if it has one.
+    ///
+    /// This is what the sender of the topic wrote, so it must be sanitized
+    /// before showing it.
+    pub fn topic_html(&self) -> Option<&str> {
+        self.base_info.topic.as_ref()?.content.topic_block.text.find_html()
+    }
+
     /// Get a list of all the valid (non expired) matrixRTC memberships and
     /// associated UserId's in this room.
     ///

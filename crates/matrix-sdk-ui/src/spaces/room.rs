@@ -39,6 +39,11 @@ pub struct SpaceRoom {
     pub display_name: String,
     /// The topic of the room, if any.
     pub topic: Option<String>,
+    /// The unsanitized HTML version of the room's topic, if it has one.
+    ///
+    /// Only set if the room is known to the client, since the server only tells
+    /// us the plain text of other rooms' topics.
+    pub topic_html: Option<String>,
     /// The URL for the room's avatar, if one is set.
     pub avatar_url: Option<OwnedMxcUri>,
     /// The type of room from `m.room.create`, if any.
@@ -108,6 +113,10 @@ impl SpaceRoom {
             name: summary.name.clone(),
             display_name,
             topic: summary.topic.clone(),
+            topic_html: known_room
+                .as_ref()
+                .filter(|room| room.topic() == summary.topic)
+                .and_then(|room| room.topic_html()),
             avatar_url: summary.avatar_url.clone(),
             room_type: summary.room_type.clone(),
             num_joined_members: summary.num_joined_members.into(),
@@ -147,6 +156,7 @@ impl SpaceRoom {
             name,
             display_name,
             topic: room_info.topic().map(ToOwned::to_owned),
+            topic_html: room_info.topic_html().map(ToOwned::to_owned),
             avatar_url: room_info.avatar_url().map(ToOwned::to_owned),
             room_type: room_info.room_type().cloned(),
             num_joined_members: if may_have_missing_members(known_room) {
