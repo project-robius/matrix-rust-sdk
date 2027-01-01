@@ -5,11 +5,13 @@ use ruma::{
         AnySyncTimelineEvent, PossiblyRedactedStateEventContent, RedactContent,
         RedactedStateEventContent, StateEventType, StaticEventContent, StaticStateEventContent,
         StrippedStateEvent, SyncStateEvent,
+        message::TextContentBlock,
         room::{
             create::{StrippedRoomCreateEvent, SyncRoomCreateEvent},
             member::{
                 MembershipState, PossiblyRedactedRoomMemberEventContent, SyncRoomMemberEvent,
             },
+            topic::TopicContentBlock,
         },
     },
     room_version_rules::RedactionRules,
@@ -224,6 +226,35 @@ impl From<&StrippedRoomCreateEvent> for MinimalStateEvent<RoomCreateWithCreatorE
             event.sender.clone(),
         );
         Self { content, event_id: None }
+    }
+}
+
+/// Fills in the `topic_block` of the given `m.room.topic` event if it's empty,
+/// i.e. if ruma didn't find one that it can read.
+///
+/// Until September 2025, Element put the list of text representations right
+/// into `m.topic`, and until April 2025, into `org.matrix.msc3765.topic`. If
+/// there is no such list either, the block just gets the plain text `topic`.
+pub fn fill_in_topic_block<T>(
+    topic_block: &mut TopicContentBlock,
+    topic: &str,
+    raw_event: &Raw<T>,
+) {
+    #[derive(Deserialize)]
+    struct OlderTopicContent {
+        #[serde(rename = "m.topic", alias = "org.matrix.msc3765.topic")]
+        text: TextContentBlock,
+    }
+
+    if topic_block.text.is_empty() {
+        *topic_block = raw_event
+            .get_field::<OlderTopicContent>("content")
+            .ok()
+            .flatten()
+            .map(|content| content.text)
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| TextContentBlock::plain(topic))
+            .into();
     }
 }
 

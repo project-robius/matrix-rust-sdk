@@ -20,7 +20,7 @@ use matrix_sdk::{
     deserialized_responses::{EncryptionInfo, UnableToDecryptInfo},
     send_queue::SendHandle,
 };
-use matrix_sdk_base::crypto::types::events::UtdCause;
+use matrix_sdk_base::{crypto::types::events::UtdCause, fill_in_topic_block};
 use ruma::{
     EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedTransactionId, OwnedUserId,
     TransactionId,
@@ -410,12 +410,21 @@ impl TimelineAction {
                         ))]
                     }
                 },
-                ev => vec![Self::add_item(TimelineItemContent::OtherState(OtherState {
-                    state_key: ev.state_key().to_owned(),
-                    content: AnyOtherStateEventContentChange::with_event_content(
-                        ev.content_change(),
-                    ),
-                }))],
+                ev => {
+                    let mut content =
+                        AnyOtherStateEventContentChange::with_event_content(ev.content_change());
+                    if let AnyOtherStateEventContentChange::RoomTopic(
+                        StateEventContentChange::Original { content, .. },
+                    ) = &mut content
+                    {
+                        fill_in_topic_block(&mut content.topic_block, &content.topic, raw_event);
+                    }
+
+                    vec![Self::add_item(TimelineItemContent::OtherState(OtherState {
+                        state_key: ev.state_key().to_owned(),
+                        content,
+                    }))]
+                }
             },
         }
     }
