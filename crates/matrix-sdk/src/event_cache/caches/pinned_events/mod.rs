@@ -14,7 +14,13 @@
 
 mod updates;
 
-use std::{cmp::Ordering, collections::BTreeSet, fmt, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    sync::Arc,
+    time::Duration,
+};
 
 use eyeball_im::VectorDiff;
 use futures_util::{StreamExt as _, stream};
@@ -29,8 +35,10 @@ use matrix_sdk_base::{
 use matrix_sdk_common::executor::spawn;
 use ruma::{
     EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId,
+    api::error::ErrorKind,
     events::{relation::RelationType, room::redaction::SyncRoomRedactionEvent},
     room_version_rules::RoomVersionRules,
+    time::Instant,
 };
 use tokio::sync::broadcast::Receiver;
 use tracing::{debug, instrument, trace, warn};
@@ -60,6 +68,10 @@ use crate::{
     event_cache::{caches::room::LinkedChunkUpdateSender, deduplicator::is_valid_event},
     room::WeakRoom,
 };
+
+/// How long to wait before asking the homeserver again for a pinned event that
+/// it doesn't have, or that it doesn't let us see.
+const UNAVAILABLE_EVENT_RETRY_DELAY: Duration = Duration::from_secs(10 * 60);
 
 pub struct PinnedEventsCacheState {
     /// The ID of the room owning this list of pinned events.
@@ -638,8 +650,12 @@ impl PinnedEventsCache {
             .config()
             .max_pinned_events_to_load;
 
-        let reload_from_network = async |room: Room| {
-            let events = match Self::reload_pinned_events(room.clone()).await {
+        // The pinned events that the homeserver didn't let us load, and when we
+        // asked for them.
+        let mut unavailable_events = BTreeMap::new();
+
+        let reload_from_network = async |room: Room, unavailable_events: &mut _| {
+            let events = match Self::reload_pinned_events(room.clone(), unavailable_events).await {
                 Ok(Some(events)) => events,
                 Ok(None) => Vec::new(),
                 Err(err) => {
@@ -681,7 +697,7 @@ impl PinnedEventsCache {
                 if !guard.state.has_exactly_pinned_events(&actual_pinned_events) {
                     // Reload the list of pinned events from network.
                     drop(guard);
-                    reload_from_network(room.clone()).await;
+                    reload_from_network(room.clone(), &mut unavailable_events).await;
                 }
             }
 
@@ -705,7 +721,15 @@ impl PinnedEventsCache {
                 break;
             };
 
-            let new_list = pinned_event_ids_to_load(max_pinned_events_to_load, new_list);
+            let mut new_list = pinned_event_ids_to_load(max_pinned_events_to_load, new_list);
+
+            // We get here upon every change of the room's info, e.g., for each new
+            // message, so don't ask for the unavailable events every time.
+            new_list.retain(|event_id| {
+                unavailable_events.get(event_id).is_none_or(|requested_at: &Instant| {
+                    requested_at.elapsed() >= UNAVAILABLE_EVENT_RETRY_DELAY
+                })
+            });
 
             let guard = match inner.state.read().await {
                 Ok(guard) => guard,
@@ -724,7 +748,7 @@ impl PinnedEventsCache {
             drop(guard);
 
             // Event IDs differ, so reload all the pinned events.
-            reload_from_network(room).await;
+            reload_from_network(room, &mut unavailable_events).await;
         }
 
         debug!("pinned events listener task ended");
@@ -738,7 +762,15 @@ impl PinnedEventsCache {
     /// Returns `None` if the list of pinned events hasn't changed since the
     /// previous time we loaded them. May return an error if there was an issue
     /// fetching the full events.
-    async fn reload_pinned_events(room: Room) -> Result<Option<Vec<Event>>> {
+    ///
+    /// Replaces the `unavailable_events` with the ones that the homeserver
+    /// doesn't have or doesn't let us see, and when we asked for them.
+    async fn reload_pinned_events(
+        room: Room,
+        unavailable_events: &mut BTreeMap<OwnedEventId, Instant>,
+    ) -> Result<Option<Vec<Event>>> {
+        unavailable_events.clear();
+
         let (max_concurrent_requests, max_pinned_events_to_load) = {
             let client = room.client();
             let config = client
@@ -773,17 +805,23 @@ impl PinnedEventsCache {
                             Some(filter),
                             Some(request_config),
                         )
-                        .await?;
+                        .await
+                        .map_err(|error| (event_id, error))?;
 
                     relations.insert(0, target);
-                    Ok::<_, crate::Error>(relations)
+                    Ok::<_, (OwnedEventId, crate::Error)>(relations)
                 }
             }))
             .buffer_unordered(max_concurrent_requests)
-            // Count successful queries.
-            .inspect(|result| {
-                if result.is_ok() {
-                    num_successful_loads += 1;
+            .inspect(|result| match result {
+                // Count successful queries.
+                Ok(_) => num_successful_loads += 1,
+                Err((event_id, error)) => {
+                    if let Some(ErrorKind::NotFound | ErrorKind::Forbidden) =
+                        error.client_api_error_kind()
+                    {
+                        unavailable_events.insert(event_id.clone(), Instant::now());
+                    }
                 }
             })
             // Get rid of error results.
