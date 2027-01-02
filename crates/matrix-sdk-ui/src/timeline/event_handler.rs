@@ -160,7 +160,11 @@ pub(super) enum HandleAggregationKind {
     PollEdit { replacement: Replacement<NewUnstablePollStartEventContentWithoutRelation> },
 
     /// Ending a related poll.
-    PollEnd,
+    PollEnd {
+        /// Whether the sender can redact the events of other users, and thus
+        /// also end their polls.
+        can_redact_other: bool,
+    },
 
     /// A location update for a live location sharing session (MSC3489).
     BeaconUpdate { location: BeaconInfo },
@@ -185,7 +189,7 @@ impl HandleAggregationKind {
             HandleAggregationKind::Edit { .. } => "an edit",
             HandleAggregationKind::PollResponse { .. } => "a poll response",
             HandleAggregationKind::PollEdit { .. } => "a poll edit",
-            HandleAggregationKind::PollEnd => "a poll end",
+            HandleAggregationKind::PollEnd { .. } => "a poll end",
             HandleAggregationKind::BeaconUpdate { .. } => "a beacon location update",
             HandleAggregationKind::BeaconStop { .. } => "a beacon stop",
             HandleAggregationKind::CallDeclined => "a call decline",
@@ -320,6 +324,14 @@ impl TimelineAction {
                         shortcode: extract_reaction_shortcode(raw_event),
                     },
                 }],
+
+                Some(AnyMessageLikeEventContent::UnstablePollEnd(c)) => {
+                    let can_redact_other = room_data_provider.can_redact_other(ev.sender()).await;
+                    vec![Self::HandleAggregation {
+                        related_event: c.relates_to.event_id,
+                        kind: HandleAggregationKind::PollEnd { can_redact_other },
+                    }]
+                }
 
                 Some(content) => {
                     vec![Self::from_content(content, in_reply_to, thread_root, thread_summary)]
@@ -477,7 +489,9 @@ impl TimelineAction {
 
             AnyMessageLikeEventContent::UnstablePollEnd(c) => Self::HandleAggregation {
                 related_event: c.relates_to.event_id,
-                kind: HandleAggregationKind::PollEnd,
+                // This is a local event, since `from_event` handles the remote
+                // ones, and we only end polls that we're allowed to end.
+                kind: HandleAggregationKind::PollEnd { can_redact_other: true },
             },
 
             AnyMessageLikeEventContent::CallInvite(_) => {
@@ -729,8 +743,8 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
             HandleAggregationKind::PollEdit { replacement } => {
                 self.handle_edit(replacement.event_id.clone(), PendingEditKind::Poll(replacement));
             }
-            HandleAggregationKind::PollEnd => {
-                self.handle_poll_end(related_event);
+            HandleAggregationKind::PollEnd { can_redact_other } => {
+                self.handle_poll_end(related_event, can_redact_other);
             }
             HandleAggregationKind::BeaconUpdate { mut location } => {
                 // Propagate the encryption info from the event context into the
@@ -845,10 +859,13 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
         );
     }
 
-    fn handle_poll_end(&mut self, poll_event_id: OwnedEventId) {
+    fn handle_poll_end(&mut self, poll_event_id: OwnedEventId, can_redact_other: bool) {
         let target = TimelineEventItemId::EventId(poll_event_id.clone());
-        let aggregation =
-            self.new_aggregation(AggregationKind::PollEnd { end_date: self.ctx.timestamp });
+        let aggregation = self.new_aggregation(AggregationKind::PollEnd {
+            sender: self.ctx.sender.clone(),
+            can_redact_other,
+            end_date: self.ctx.timestamp,
+        });
         self.meta.aggregations.add(target.clone(), aggregation.clone());
 
         if let Some(new_item) = find_item_and_apply_aggregation(

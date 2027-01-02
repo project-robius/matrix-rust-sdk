@@ -23,8 +23,9 @@ use ruma::{
 use strass::assert_let;
 
 use crate::timeline::{
-    EventSendState, EventTimelineItem, TimelineDetails, TimelineEventItemId, event_item::PollState,
-    tests::TestTimeline,
+    EventSendState, EventTimelineItem, TimelineDetails, TimelineEventItemId,
+    event_item::PollState,
+    tests::{TestRoomDataProvider, TestTimeline, TestTimelineBuilder},
 };
 
 /// A time in the year 2100, for servers whose clock is ahead of ours.
@@ -335,6 +336,33 @@ async fn test_the_earliest_end_of_a_poll_counts() {
                 assert!(item.reactions().contains_key("👍"));
             },
         )
+        .await;
+}
+
+#[async_test]
+async fn test_only_the_creator_and_moderators_can_end_a_poll() {
+    let provider = TestRoomDataProvider::default().with_moderator(User::Carol);
+    let timeline = TestTimelineBuilder::new().provider(provider).build().await;
+
+    let start = start_at(1);
+    let bobs_end = end_at(2, User::Bob);
+    let edit = edit_at(3, User::Alice, "Edited?");
+    let carols_end = end_at(4, User::Carol);
+    let late_edit = edit_at(5, User::Alice, "Edited again?");
+    let alices_end = end_at(6, User::Alice);
+
+    // Bob can't end Alice's poll.
+    timeline
+        .check_in_any_order([start.clone(), bobs_end.clone(), edit.clone()], |item| {
+            assert_poll(item, "Edited?", None);
+        })
+        .await;
+
+    // But Carol and Alice can.
+    timeline
+        .check_in_any_order([start, bobs_end, edit, carols_end, late_edit, alices_end], |item| {
+            assert_poll(item, "Edited?", Some(4));
+        })
         .await;
 }
 

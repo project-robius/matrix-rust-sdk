@@ -121,6 +121,11 @@ pub(crate) enum AggregationKind {
     /// Only the earliest one counts, and it also decides which edits of the
     /// poll count, so this is handled like an [`AggregationKind::Edit`].
     PollEnd {
+        /// Sender of the poll's end.
+        sender: OwnedUserId,
+        /// Whether the sender can redact the events of other users, and thus
+        /// also end their polls.
+        can_redact_other: bool,
         /// Timestamp at which the poll ends, i.e. all the responses with a
         /// timestamp prior to this one should be taken into account (and all
         /// the responses with a timestamp after this one should be dropped).
@@ -1254,9 +1259,9 @@ fn resolve_edits(
 
 /// Work out again when a poll has ended, and which one of its edits applies.
 ///
-/// The earliest end counts, and the most recent valid edit that isn't later
-/// than that one. Like for votes, this goes by the timestamps, so it doesn't
-/// matter in which order we've received the events.
+/// The earliest valid end counts, and the most recent valid edit that isn't
+/// later than that one. Like for votes, this goes by the timestamps, so it
+/// doesn't matter in which order we've received the events.
 fn resolve_poll(
     aggregations: &Aggregations,
     target: &TimelineEventItemId,
@@ -1268,10 +1273,13 @@ fn resolve_poll(
 
     let end = aggregations
         .applied_to(target)
-        .filter_map(|agg| {
-            let end_date =
-                as_variant!(agg.kind, AggregationKind::PollEnd { end_date } => end_date)?;
-            Some(time_of(agg, end_date))
+        .filter_map(|agg| match &agg.kind {
+            AggregationKind::PollEnd { sender, can_redact_other, end_date }
+                if *can_redact_other || sender == event.sender() =>
+            {
+                Some(time_of(agg, *end_date))
+            }
+            _ => None,
         })
         .min();
 

@@ -33,7 +33,7 @@ use matrix_sdk_ui::timeline::{
     default_event_filter,
 };
 use ruma::{
-    EventId, MilliSecondsSinceUnixEpoch, event_id,
+    EventId, MilliSecondsSinceUnixEpoch, RoomVersionId, event_id,
     events::{
         MessageLikeEventType, TimelineEventType,
         room::{
@@ -1090,4 +1090,51 @@ async fn test_custom_msglike_event_in_timeline() {
            assert_eq!(observed_other, other_msglike);
        }
     );
+}
+
+#[async_test]
+async fn test_moderators_can_end_polls_of_others() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    let room_id = room_id!("!a98sd12bjh:example.org");
+    let f = EventFactory::new();
+    let room = server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_state_event(f.create(User::Alice, RoomVersionId::V11))
+                .add_state_event(f.power_levels().sender(User::Alice).set_users([(User::Bob, 50)])),
+        )
+        .await;
+    server.mock_room_state_encryption().plain().mount().await;
+
+    let timeline = room.timeline().await.unwrap();
+    let (_, mut timeline_stream) = timeline.subscribe().await;
+
+    // Alice starts two polls. Bob can redact her messages, but Carol can't.
+    let (poll1, poll2) = (event_id!("$1"), event_id!("$2"));
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(
+                    f.poll_start("1?", "1?", vec!["Yes"]).sender(User::Alice).event_id(poll1),
+                )
+                .add_timeline_event(
+                    f.poll_start("2?", "2?", vec!["Yes"]).sender(User::Alice).event_id(poll2),
+                )
+                .add_timeline_event(f.poll_end("ended", poll1).sender(User::Bob))
+                .add_timeline_event(f.poll_end("ended", poll2).sender(User::Carol)),
+        )
+        .await;
+
+    assert_let_timeout!(Some(_) = timeline_stream.next());
+    let items = timeline.items().await;
+    let have_ended: Vec<_> = items
+        .iter()
+        .filter_map(|item| item.as_event()?.content().as_poll())
+        .map(|poll| poll.results().end_time.is_some())
+        .collect();
+    assert_eq!(have_ended, [true, false]);
 }

@@ -112,6 +112,12 @@ pub(super) trait RoomDataProvider:
         user_id: &'a UserId,
     ) -> impl Future<Output = Option<Profile>> + SendOutsideWasm + 'a;
 
+    /// Whether the given user can currently redact the events of other users.
+    fn can_redact_other<'a>(
+        &'a self,
+        user_id: &'a UserId,
+    ) -> impl Future<Output = bool> + SendOutsideWasm + 'a;
+
     /// Loads a user receipt from the storage backend.
     fn load_user_receipt<'a>(
         &'a self,
@@ -182,6 +188,10 @@ impl RoomDataProvider for Room {
 
     async fn profile_from_user_id<'a>(&'a self, user_id: &'a UserId) -> Option<Profile> {
         Profile::load(self, user_id).await
+    }
+
+    async fn can_redact_other<'a>(&'a self, user_id: &'a UserId) -> bool {
+        self.power_levels_or_default().await.user_can_redact_event_of_other(user_id)
     }
 
     async fn load_user_receipt<'a>(

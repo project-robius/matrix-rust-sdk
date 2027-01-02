@@ -289,6 +289,11 @@ struct TestRoomDataProvider {
     /// Configurable at construction, static for the lifetime of the provider.
     fully_read_marker: Option<OwnedEventId>,
 
+    /// The users who can redact the events of other users.
+    ///
+    /// Configurable at construction, static for the lifetime of the provider.
+    moderators: Vec<OwnedUserId>,
+
     /// Events sent with that room data provider.
     pub sent_events: Arc<RwLock<Vec<AnyMessageLikeEventContent>>>,
 
@@ -307,6 +312,11 @@ impl TestRoomDataProvider {
 
     fn with_fully_read_marker(mut self, event_id: OwnedEventId) -> Self {
         self.fully_read_marker = Some(event_id);
+        self
+    }
+
+    fn with_moderator(mut self, user_id: impl Into<OwnedUserId>) -> Self {
+        self.moderators.push(user_id.into());
         self
     }
 }
@@ -370,6 +380,10 @@ impl RoomDataProvider for TestRoomDataProvider {
 
     async fn profile_from_user_id<'a>(&'a self, _user_id: &'a UserId) -> Option<Profile> {
         None
+    }
+
+    async fn can_redact_other<'a>(&'a self, user_id: &'a UserId) -> bool {
+        self.moderators.iter().any(|moderator| moderator == user_id)
     }
 
     async fn load_user_receipt<'a>(
