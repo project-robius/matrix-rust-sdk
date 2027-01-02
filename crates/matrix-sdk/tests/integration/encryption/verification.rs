@@ -1,16 +1,30 @@
-use std::assert_matches;
+use std::{assert_matches, collections::BTreeMap, time::Duration};
 
-use futures_util::FutureExt;
+use futures_util::{FutureExt, StreamExt};
 use matrix_sdk::{
-    Client,
-    encryption::VerificationState,
+    Client, SlidingSyncList,
+    encryption::{
+        VerificationState,
+        verification::{SasState, SasVerification, Verification},
+    },
+    sleep::sleep,
     test_utils::{logged_in_client_with_server, mocks::MatrixMockServer},
+    timeout::timeout,
 };
-use matrix_sdk_test::async_test;
-use ruma::{owned_device_id, owned_user_id, user_id};
+use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
+use ruma::{
+    EventId, RoomId,
+    api::client::sync::sync_events::msc4186,
+    assign, event_id,
+    events::{AnySyncTimelineEvent, MessageLikeEventType, key::verification::VerificationMethod},
+    owned_device_id, owned_user_id, room_id,
+    serde::Raw,
+    user_id,
+};
 use serde_json::json;
+use tokio::sync::{mpsc, oneshot};
 use wiremock::{
-    Mock, ResponseTemplate,
+    Mock, MockGuard, Request, ResponseTemplate,
     matchers::{body_json, method, path},
 };
 
@@ -343,4 +357,247 @@ async fn test_request_user_identity() {
 
     assert_matches!(encryption.request_user_identity(bob_id).await, Ok(Some(_)));
     assert_matches!(encryption.get_user_identity(bob_id).await, Ok(Some(_)));
+}
+
+/// Let the client send an event of the given type, and capture it.
+async fn capture_event(
+    server: &MatrixMockServer,
+    client: &Client,
+    event_type: MessageLikeEventType,
+    event_id: &EventId,
+) -> (MockGuard, oneshot::Receiver<Raw<AnySyncTimelineEvent>>) {
+    let (event, mock) = server
+        .mock_room_send()
+        .expect_any_access_token()
+        .for_type(event_type)
+        .ok_with_capture(event_id, client.user_id().unwrap());
+
+    (mock.mount_as_scoped().await, event)
+}
+
+/// Let the client receive an event of a room with a sliding sync that doesn't
+/// handle encryption, like the one for the room list.
+async fn receive_with_room_sync(
+    server: &MatrixMockServer,
+    client: &Client,
+    room_id: &RoomId,
+    event: Raw<AnySyncTimelineEvent>,
+) {
+    let room = assign!(msc4186::response::Room::new(), { timeline: vec![event] });
+
+    server
+        .mock_sliding_sync()
+        .expect_any_access_token()
+        .ok_and_run(
+            client,
+            |builder| builder.add_list(SlidingSyncList::builder("rooms")),
+            assign!(msc4186::Response::new("pos".to_owned()), {
+                rooms: BTreeMap::from([(room_id.to_owned(), room)]),
+            }),
+        )
+        .await;
+}
+
+/// Let Bob verify Alice in a room, up to the point where Bob has sent her his
+/// key.
+///
+/// Returns Alice's client, her side of the verification, and the message with
+/// Bob's key, which she hasn't received yet.
+async fn verify_in_room_until_key_is_sent(
+    server: &MatrixMockServer,
+    room_id: &RoomId,
+) -> (Client, SasVerification, Raw<AnySyncTimelineEvent>) {
+    let request_id = event_id!("$request");
+    let methods = vec![VerificationMethod::SasV1];
+
+    server.mock_crypto_endpoints_preset().await;
+    server.mock_room_state_encryption().expect_any_access_token().plain().mount().await;
+
+    let (alice, bob) = server.set_up_alice_and_bob_for_encryption().await;
+    let alice_id = alice.user_id().unwrap();
+    let bob_id = bob.user_id().unwrap();
+    bootstrap_cross_signing(&alice).await;
+
+    let f = EventFactory::new().room(room_id);
+    server
+        .mock_get_members()
+        .expect_any_access_token()
+        .ok(vec![f.member(alice_id).into_raw(), f.member(bob_id).into_raw()])
+        .mount()
+        .await;
+    server
+        .mock_sync()
+        .expect_any_access_token()
+        .ok_and_run(&bob, |builder| {
+            builder
+                .add_joined_room(JoinedRoomBuilder::new(room_id))
+                .add_global_account_data(f.direct().add_user(alice_id, room_id));
+        })
+        .await;
+
+    // Bob asks Alice to verify him, and she accepts.
+    let (_guard, event) =
+        capture_event(server, &bob, MessageLikeEventType::RoomMessage, request_id).await;
+    let alice_identity = bob.encryption().request_user_identity(alice_id).await.unwrap().unwrap();
+    let bob_request =
+        alice_identity.request_verification_with_methods(methods.clone()).await.unwrap();
+    receive_with_room_sync(server, &alice, room_id, event.await.unwrap()).await;
+
+    let (_guard, event) = capture_event(
+        server,
+        &alice,
+        MessageLikeEventType::KeyVerificationReady,
+        event_id!("$ready"),
+    )
+    .await;
+    let alice_request =
+        alice.encryption().get_verification_request(bob_id, request_id).await.unwrap();
+    alice_request.accept_with_methods(methods).await.unwrap();
+    let ready = event.await.unwrap();
+    server
+        .mock_sync()
+        .expect_any_access_token()
+        .ok_and_run(&bob, |builder| {
+            builder.add_joined_room(JoinedRoomBuilder::new(room_id).add_timeline_event(ready));
+        })
+        .await;
+
+    // Bob wants to compare emojis, and she accepts that, too.
+    let (_guard, event) = capture_event(
+        server,
+        &bob,
+        MessageLikeEventType::KeyVerificationStart,
+        event_id!("$start"),
+    )
+    .await;
+    bob_request.start_sas().await.unwrap().unwrap();
+    receive_with_room_sync(server, &alice, room_id, event.await.unwrap()).await;
+
+    let (_guard, event) = capture_event(
+        server,
+        &alice,
+        MessageLikeEventType::KeyVerificationAccept,
+        event_id!("$accept"),
+    )
+    .await;
+    let Some(Verification::SasV1(alice_sas)) =
+        alice.encryption().get_verification(bob_id, request_id.as_str()).await
+    else {
+        panic!("Alice should have received the start of the verification");
+    };
+    alice_sas.accept().await.unwrap();
+    let accept = event.await.unwrap();
+
+    // Then Bob sends his key on his own.
+    let (_guard, event) = capture_event(
+        server,
+        &bob,
+        MessageLikeEventType::KeyVerificationKey,
+        event_id!("$bobs_key"),
+    )
+    .await;
+    server
+        .mock_sync()
+        .expect_any_access_token()
+        .ok_and_run(&bob, |builder| {
+            builder.add_joined_room(JoinedRoomBuilder::new(room_id).add_timeline_event(accept));
+        })
+        .await;
+
+    (alice, alice_sas, event.await.unwrap())
+}
+
+/// Wait until the user can compare the emojis.
+async fn wait_for_emojis(sas: &SasVerification) {
+    let mut states = sas.changes();
+
+    while !sas.can_be_presented() {
+        let state = timeout(states.next(), Duration::from_secs(5))
+            .await
+            .expect("The keys should be exchanged soon");
+        assert_matches!(state, Some(SasState::Accepted { .. } | SasState::KeysExchanged { .. }));
+    }
+}
+
+#[async_test]
+async fn test_verification_reply_in_room_does_not_wait_for_the_encryption_sync() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!dm:example.org");
+    let (alice, sas, bobs_key) = verify_in_room_until_key_is_sent(&server, room_id).await;
+
+    let (_guard, alices_key) = capture_event(
+        &server,
+        &alice,
+        MessageLikeEventType::KeyVerificationKey,
+        event_id!("$alices_key"),
+    )
+    .await;
+
+    // There's no encryption sync here at all.
+    receive_with_room_sync(&server, &alice, room_id, bobs_key).await;
+
+    timeout(alices_key, Duration::from_secs(5)).await.expect("Alice should reply").unwrap();
+    wait_for_emojis(&sas).await;
+}
+
+#[async_test]
+async fn test_failed_verification_reply_in_room_is_only_repeated_by_the_encryption_sync() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!dm:example.org");
+    let (alice, sas, bobs_key) = verify_in_room_until_key_is_sent(&server, room_id).await;
+
+    {
+        let (attempt_sender, mut attempts) = mpsc::unbounded_channel();
+        let _guard = server
+            .mock_room_send()
+            .expect_any_access_token()
+            .for_type(MessageLikeEventType::KeyVerificationKey)
+            .respond_with(move |_: &Request| {
+                attempt_sender.send(()).unwrap();
+                ResponseTemplate::new(403)
+                    .set_body_json(json!({ "errcode": "M_FORBIDDEN", "error": "Not now" }))
+            })
+            .mount_as_scoped()
+            .await;
+
+        receive_with_room_sync(&server, &alice, room_id, bobs_key).await;
+        timeout(attempts.recv(), Duration::from_secs(5)).await.expect("Alice should reply");
+
+        // The room sync gets many responses. It must not try again each time.
+        let message = EventFactory::new()
+            .room(room_id)
+            .sender(user_id!("@bob:example.org"))
+            .text_msg("Hello?")
+            .event_id(event_id!("$hello"))
+            .into_raw_sync();
+        receive_with_room_sync(&server, &alice, room_id, message).await;
+        sleep(Duration::from_millis(100)).await;
+        assert!(attempts.is_empty());
+        assert!(!sas.can_be_presented());
+    }
+
+    let (_guard, alices_key) = capture_event(
+        &server,
+        &alice,
+        MessageLikeEventType::KeyVerificationKey,
+        event_id!("$alices_key"),
+    )
+    .await;
+
+    server
+        .mock_sliding_sync()
+        .expect_any_access_token()
+        .ok_and_run(
+            &alice,
+            |builder| {
+                builder.with_e2ee_extension(
+                    assign!(msc4186::request::E2EE::default(), { enabled: true }),
+                )
+            },
+            msc4186::Response::new("pos".to_owned()),
+        )
+        .await;
+
+    timeout(alices_key, Duration::from_secs(5)).await.expect("Alice should reply").unwrap();
+    wait_for_emojis(&sas).await;
 }

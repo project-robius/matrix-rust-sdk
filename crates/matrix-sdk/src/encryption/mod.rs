@@ -59,8 +59,8 @@ use matrix_sdk_base::{
 };
 use matrix_sdk_common::{executor::spawn, locks::Mutex as StdMutex};
 use ruma::{
-    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedRoomId, OwnedUserId, TransactionId,
-    UserId,
+    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedRoomId, OwnedTransactionId,
+    OwnedUserId, TransactionId, UserId,
     api::{
         client::{
             keys::{get_keys, upload_keys, upload_signing_keys},
@@ -229,6 +229,10 @@ pub(crate) struct EncryptionData {
     /// locked while we do that.
     pub key_requests_sent_at: Mutex<Option<Instant>>,
 
+    /// The queued verification requests that we already sent, or tried to send,
+    /// outside of the encryption sync.
+    pub attempted_verification_requests: StdMutex<HashSet<OwnedTransactionId>>,
+
     /// State for the dehydrated-devices manager (event channel, scheduled
     /// rotation task).
     #[cfg(feature = "unstable-msc3814")]
@@ -246,6 +250,7 @@ impl EncryptionData {
             prioritized_rooms: Default::default(),
             encryption_syncs: Default::default(),
             key_requests_sent_at: Default::default(),
+            attempted_verification_requests: Default::default(),
             #[cfg(feature = "unstable-msc3814")]
             dehydrated_devices_state: Default::default(),
         }
@@ -1020,6 +1025,44 @@ impl Client {
         self.send_all_outgoing_requests(requests).await;
 
         Ok(())
+    }
+
+    /// Send the verification requests that were queued since the last call,
+    /// like our replies to messages that we received in a room.
+    ///
+    /// This happens in the background. If one of them fails, the encryption
+    /// sync tries it again, along with all other outgoing requests. Unlike
+    /// those, these ones can be sent at any time.
+    #[instrument(skip_all)]
+    pub(crate) async fn send_new_verification_requests(&self) {
+        // A notification client shares its `OlmMachine` with the main client,
+        // which handles all verifications, and it doesn't know the rooms that
+        // they're in.
+        if !self.base_client().handle_verification_events {
+            return;
+        }
+
+        let Some(mut requests) =
+            self.olm_machine().await.as_ref().map(OlmMachine::outgoing_verification_requests)
+        else {
+            return;
+        };
+
+        {
+            let mut attempted = self.inner.e2ee.attempted_verification_requests.lock();
+
+            attempted.retain(|id| requests.iter().any(|request| request.request_id() == id));
+            requests.retain(|request| attempted.insert(request.request_id().to_owned()));
+        }
+
+        if requests.is_empty() {
+            return;
+        }
+
+        let client = self.clone();
+        self.task_monitor().spawn_finite_task("send verification requests", async move {
+            client.send_all_outgoing_requests(requests).await;
+        });
     }
 
     async fn send_all_outgoing_requests(&self, requests: Vec<OutgoingRequest>) {

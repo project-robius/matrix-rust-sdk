@@ -739,10 +739,15 @@ impl SlidingSync {
             //
             // Fixes https://github.com/element-hq/element-x-ios/issues/2428
             #[cfg(feature = "e2e-encryption")]
-            if this.is_e2ee_enabled()
-                && let Err(error) = this.inner.client.send_outgoing_requests().await
-            {
-                error!(?error, "Error while sending outgoing E2EE requests");
+            if this.is_e2ee_enabled() {
+                if let Err(error) = this.inner.client.send_outgoing_requests().await {
+                    error!(?error, "Error while sending outgoing E2EE requests");
+                }
+            } else {
+                // If users verify each other in a room, we receive their
+                // messages here. The encryption sync doesn't notice that there
+                // are replies to send until it gets a response itself.
+                this.inner.client.send_new_verification_requests().await;
             }
 
             debug!("Done handling response");

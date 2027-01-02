@@ -714,6 +714,17 @@ impl OlmMachine {
         self.inner.key_request_machine.outgoing_key_requests().await
     }
 
+    /// Get only those [outgoing requests] that belong to interactive
+    /// verifications, like our replies to the messages of the other side.
+    ///
+    /// Just like the [key requests], they can be sent out at any time.
+    ///
+    /// [outgoing requests]: OlmMachine::outgoing_requests
+    /// [key requests]: OlmMachine::outgoing_key_requests
+    pub fn outgoing_verification_requests(&self) -> Vec<OutgoingRequest> {
+        self.inner.verification_machine.outgoing_messages()
+    }
+
     /// Generate an "out-of-band" key query request for the given set of users.
     ///
     /// This can be useful if we need the results from [`get_identity`] or
