@@ -327,6 +327,12 @@ impl VerificationRequest {
         self.creation_time.elapsed() > VERIFICATION_TIMEOUT
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn set_creation_time(&mut self, time: Instant) {
+        self.creation_time = time.into();
+    }
+
     /// Get the time left before the verification flow will time out, without
     /// further action.
     pub fn time_remaining(&self) -> Duration {
