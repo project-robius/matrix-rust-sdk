@@ -14,8 +14,9 @@
 
 //! This module handles rendering of MSC3381 polls in the timeline.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
+use matrix_sdk::deserialized_responses::EncryptionInfo;
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedUserId, UserId,
     events::poll::{
@@ -43,6 +44,16 @@ pub struct PollState {
     pub(in crate::timeline) response_data: Vec<ResponseData>,
     pub(in crate::timeline) end_event_timestamp: Option<MilliSecondsSinceUnixEpoch>,
     pub(in crate::timeline) has_been_edited: bool,
+    /// What [`Self::edit`] has replaced, if the poll has been edited.
+    unedited: Option<Box<UneditedPoll>>,
+}
+
+/// What an edit replaces in the item of a poll.
+#[derive(Clone, Debug)]
+struct UneditedPoll {
+    fallback_text: Option<String>,
+    poll_start: UnstablePollStartContentBlock,
+    encryption_info: Option<Arc<EncryptionInfo>>,
 }
 
 #[derive(Clone, Debug)]
@@ -63,37 +74,37 @@ impl PollState {
             response_data: vec![],
             end_event_timestamp: None,
             has_been_edited: false,
+            unedited: None,
         }
     }
 
-    /// Applies an edit to a poll, returns `None` if the poll was already marked
-    /// as finished.
+    /// Applies an edit to a poll that hasn't been edited yet, and keeps what it
+    /// replaces, including the given `encryption_info` of the poll's item.
     pub(crate) fn edit(
         &self,
         replacement: NewUnstablePollStartEventContentWithoutRelation,
-    ) -> Option<Self> {
-        if self.end_event_timestamp.is_none() {
-            let mut clone = self.clone();
-            clone.poll_start = replacement.poll_start;
-            clone.fallback_text = replacement.text;
-            clone.has_been_edited = true;
-            Some(clone)
-        } else {
-            None
-        }
+        encryption_info: Option<Arc<EncryptionInfo>>,
+    ) -> Self {
+        let mut clone = self.clone();
+        clone.unedited = Some(Box::new(UneditedPoll {
+            fallback_text: clone.fallback_text,
+            poll_start: clone.poll_start,
+            encryption_info,
+        }));
+        clone.poll_start = replacement.poll_start;
+        clone.fallback_text = replacement.text;
+        clone.has_been_edited = true;
+        clone
     }
 
-    /// Reverts an edit applied with [`Self::edit`], by restoring the fields it
-    /// replaced from `unedited`.
-    ///
-    /// Responses are left alone: they're part of the state an edit carries
-    /// over, so the ones received since the edit was applied are kept.
-    pub(crate) fn unedit(&self, unedited: &Self) -> Self {
-        let mut clone = self.clone();
-        clone.poll_start = unedited.poll_start.clone();
-        clone.fallback_text = unedited.fallback_text.clone();
-        clone.has_been_edited = unedited.has_been_edited;
-        clone
+    /// Takes back the edit applied with [`Self::edit`], if there's any, and
+    /// returns the previous encryption info of the poll's item.
+    pub(crate) fn unedit(&mut self) -> Option<Option<Arc<EncryptionInfo>>> {
+        let unedited = *self.unedited.take()?;
+        self.fallback_text = unedited.fallback_text;
+        self.poll_start = unedited.poll_start;
+        self.has_been_edited = false;
+        Some(unedited.encryption_info)
     }
 
     /// Add a response to a poll.
@@ -119,18 +130,6 @@ impl PollState {
             .position(|resp| resp.sender == sender && resp.timestamp == timestamp)
         {
             self.response_data.remove(idx);
-        }
-    }
-
-    /// Marks the poll as ended.
-    ///
-    /// Returns false if the poll was already ended, true otherwise.
-    pub(crate) fn end(&mut self, timestamp: MilliSecondsSinceUnixEpoch) -> bool {
-        if self.end_event_timestamp.is_none() {
-            self.end_event_timestamp = Some(timestamp);
-            true
-        } else {
-            false
         }
     }
 

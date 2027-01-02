@@ -772,6 +772,7 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
             as_variant!(&self.ctx.flow, Flow::Remote { encryption_info, .. } => encryption_info.clone()).flatten();
         let aggregation = self.new_aggregation(AggregationKind::Edit(PendingEdit {
             kind: edit_kind,
+            timestamp: self.ctx.timestamp,
             edit_json: self.ctx.flow.raw_event().cloned(),
             encryption_info,
             bundled_item_owner: None,
@@ -845,17 +846,27 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
     }
 
     fn handle_poll_end(&mut self, poll_event_id: OwnedEventId) {
-        let target = TimelineEventItemId::EventId(poll_event_id);
+        let target = TimelineEventItemId::EventId(poll_event_id.clone());
         let aggregation =
             self.new_aggregation(AggregationKind::PollEnd { end_date: self.ctx.timestamp });
         self.meta.aggregations.add(target.clone(), aggregation.clone());
-        find_item_and_apply_aggregation(
+
+        if let Some(new_item) = find_item_and_apply_aggregation(
             &self.meta.aggregations,
             self.items,
             &target,
             aggregation,
             &self.meta.room_version_rules,
-        );
+        ) {
+            // This might have taken back an edit, so update all events that
+            // replied to this poll too.
+            Self::maybe_update_responses(
+                self.meta,
+                self.items,
+                &poll_event_id,
+                EmbeddedEvent::from_timeline_item(&new_item),
+            );
+        }
     }
 
     /// Handle a stop `beacon_info` state event by finding the existing live

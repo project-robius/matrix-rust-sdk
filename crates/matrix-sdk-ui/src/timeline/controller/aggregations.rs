@@ -89,6 +89,9 @@ pub(in crate::timeline) struct PendingEdit {
     /// The kind of edit this is.
     pub kind: PendingEditKind,
 
+    /// The edit's `origin_server_ts` field (or creation time for local echo).
+    pub timestamp: MilliSecondsSinceUnixEpoch,
+
     /// The raw JSON for the edit.
     pub edit_json: Option<Raw<AnySyncTimelineEvent>>,
 
@@ -114,6 +117,9 @@ pub(crate) enum AggregationKind {
     },
 
     /// This is the marker of the end of a poll.
+    ///
+    /// Only the earliest one counts, and it also decides which edits of the
+    /// poll count, so this is handled like an [`AggregationKind::Edit`].
     PollEnd {
         /// Timestamp at which the poll ends, i.e. all the responses with a
         /// timestamp prior to this one should be taken into account (and all
@@ -369,16 +375,6 @@ impl Aggregation {
                 }
             }
 
-            AggregationKind::PollEnd { end_date } => match poll_state_from_item(event) {
-                Ok(state) => {
-                    if !state.end(*end_date) {
-                        return ApplyAggregationResult::Error(AggregationError::PollAlreadyEnded);
-                    }
-                    ApplyAggregationResult::UpdatedItem
-                }
-                Err(err) => ApplyAggregationResult::Error(err),
-            },
-
             AggregationKind::Reaction { key, sender, timestamp, shortcode } => {
                 let previous_reaction =
                     event.reactions().get(key).and_then(|by_user| by_user.get(sender));
@@ -405,7 +401,7 @@ impl Aggregation {
                 }
             }
 
-            AggregationKind::Edit(_) => {
+            AggregationKind::PollEnd { .. } | AggregationKind::Edit(_) => {
                 // Let the caller handle the edit.
                 ApplyAggregationResult::Edit
             }
@@ -463,11 +459,6 @@ impl Aggregation {
                 ApplyAggregationResult::UpdatedItem
             }
 
-            AggregationKind::PollEnd { .. } => {
-                // Assume we can't undo a poll end event at the moment.
-                ApplyAggregationResult::Error(AggregationError::CantUndoPollEnd)
-            }
-
             AggregationKind::Redaction { .. } => {
                 if self.is_local() {
                     if event.unredacted_item.is_some() {
@@ -509,7 +500,7 @@ impl Aggregation {
                 }
             }
 
-            AggregationKind::Edit(_) => {
+            AggregationKind::PollEnd { .. } | AggregationKind::Edit(_) => {
                 // Let the caller handle the edit.
                 ApplyAggregationResult::Edit
             }
@@ -603,7 +594,9 @@ impl Aggregations {
     /// added again along with the events.
     ///
     /// This also keeps the reactions to the dropped items, since those can
-    /// still be redacted. The dropped items include all other aggregations.
+    /// still be redacted, and the edits and ends of dropped polls, since a new
+    /// one might change which of them count. The dropped items include all
+    /// other aggregations.
     pub fn clear(&mut self, dropped_items: &Vector<Arc<TimelineItem>>) {
         let dropped_items: HashSet<_> =
             dropped_items.iter().filter_map(|item| Some(item.as_event()?.identifier())).collect();
@@ -613,7 +606,16 @@ impl Aggregations {
             aggregations.retain_mut(|agg| {
                 agg.is_outdated = agg.send_state.is_none();
                 !agg.is_outdated
-                    || is_dropped && matches!(agg.kind, AggregationKind::Reaction { .. })
+                    || is_dropped
+                        && matches!(
+                            agg.kind,
+                            AggregationKind::Reaction { .. }
+                                | AggregationKind::PollEnd { .. }
+                                | AggregationKind::Edit(PendingEdit {
+                                    kind: PendingEditKind::Poll(_),
+                                    ..
+                                })
+                        )
             });
         }
 
@@ -621,7 +623,8 @@ impl Aggregations {
         self.pending_beacon_stops.clear();
     }
 
-    /// Forget the reactions to the dropped items that [`Self::clear`] has kept.
+    /// Forget the aggregations of the dropped items that [`Self::clear`] has
+    /// kept.
     pub fn forget_outdated(&mut self) {
         for aggregations in self.related_events.values_mut() {
             aggregations.retain(|agg| !agg.is_outdated);
@@ -898,8 +901,8 @@ impl Aggregations {
             self.promote_pending_beacon_stop(sender, event_id.clone(), &live_location.beacon_info);
         }
 
-        // If the item was dropped before, the reactions that it had back then
-        // don't count anymore.
+        // If the item was dropped before, the aggregations that it had back
+        // then don't count anymore.
         if let Some(aggregations) = self.related_events.get_mut(item_id) {
             aggregations.retain(|agg| {
                 if agg.is_outdated {
@@ -1158,13 +1161,19 @@ impl Aggregations {
 /// Look at all the edits of a given event, and apply the most recent one, if
 /// found.
 ///
-/// Returns true if an edit was found and applied, false otherwise.
+/// Returns true if an edit was found and applied, or if the event is a poll;
+/// false otherwise.
 fn resolve_edits(
     aggregations: &Aggregations,
     target: &TimelineEventItemId,
     items: &ObservableItemsTransaction<'_>,
     event: &mut Cow<'_, EventTimelineItem>,
 ) -> bool {
+    if event.content().is_poll() {
+        resolve_poll(aggregations, target, event);
+        return true;
+    }
+
     // A tuple of the best edit, if we have found one and a boolean indicating
     // if the edit is coming from a local echo. If it's from a local echo, we
     // can't validate it as we don't have a raw JSON, but this isn't that
@@ -1243,6 +1252,60 @@ fn resolve_edits(
     }
 }
 
+/// Work out again when a poll has ended, and which one of its edits applies.
+///
+/// The earliest end counts, and the most recent valid edit that isn't later
+/// than that one. Like for votes, this goes by the timestamps, so it doesn't
+/// matter in which order we've received the events.
+fn resolve_poll(
+    aggregations: &Aggregations,
+    target: &TimelineEventItemId,
+    event: &mut Cow<'_, EventTimelineItem>,
+) {
+    // Our own local echoes will get a later timestamp from the server than all
+    // that it has sent us so far, whatever our clock says.
+    let time_of = |agg: &Aggregation, timestamp| (agg.send_state.is_some(), timestamp);
+
+    let end = aggregations
+        .applied_to(target)
+        .filter_map(|agg| {
+            let end_date =
+                as_variant!(agg.kind, AggregationKind::PollEnd { end_date } => end_date)?;
+            Some(time_of(agg, end_date))
+        })
+        .min();
+
+    let mut edits: Vec<_> = aggregations
+        .applied_to(target)
+        .filter_map(|agg| {
+            let edit = as_variant!(&agg.kind, AggregationKind::Edit)?;
+            let event_id = as_variant!(&agg.own_id, TimelineEventItemId::EventId);
+            Some((time_of(agg, edit.timestamp), event_id, edit))
+        })
+        .filter(|(time, ..)| end.is_none_or(|end| *time <= end))
+        .collect();
+    edits.sort_by_key(|&(time, event_id, _)| (time, event_id));
+
+    // Start over from the original poll.
+    let Ok(poll) = poll_state_from_item(event) else { return };
+    poll.end_event_timestamp = end.map(|(_, end_date)| end_date);
+    if let Some(encryption_info) = poll.unedit()
+        && let Some(remote) = event.to_mut().as_remote_mut()
+    {
+        remote.encryption_info = encryption_info;
+        remote.latest_edit_json = None;
+    }
+
+    for ((is_local_echo, _), _, edit) in edits.into_iter().rev() {
+        if edit_item(event, edit.clone(), is_local_echo) {
+            break;
+        }
+    }
+
+    // Our own pending edits can still fail or be cancelled if they're too late.
+    event.to_mut().edit_send_state = edit_send_state(aggregations.applied_to(target));
+}
+
 /// Put back what our own edits of the given item replaced, once none of them is
 /// left.
 ///
@@ -1253,18 +1316,10 @@ fn unapply_local_edits(event: &mut Cow<'_, EventTimelineItem>) -> bool {
     }
 
     let item = event.to_mut();
-    if let Some(kind) = item.unedited_kind.take().map(|kind| *kind)
+    if let Some(kind) = item.unedited_kind.take()
         && let TimelineItemContent::MsgLike(content) = &item.content
     {
-        // A poll's votes live in the state an edit carries over, so only put
-        // back the fields the edit replaced.
-        let kind = match (kind, &content.kind) {
-            (MsgLikeKind::Poll(unedited), MsgLikeKind::Poll(current)) => {
-                MsgLikeKind::Poll(current.unedit(&unedited))
-            }
-            (kind, _) => kind,
-        };
-        item.content = TimelineItemContent::MsgLike(content.with_kind(kind));
+        item.content = TimelineItemContent::MsgLike(content.with_kind(*kind));
     }
     item.edit_send_state = None;
 
@@ -1338,7 +1393,7 @@ fn edit_item(
         return false;
     };
 
-    let PendingEdit { kind: edit_kind, edit_json, encryption_info, bundled_item_owner: _ } = edit;
+    let PendingEdit { kind: edit_kind, edit_json, encryption_info, .. } = edit;
 
     match (edit_kind, content) {
         (
@@ -1364,21 +1419,14 @@ fn edit_item(
             MsgLikeContent { kind: MsgLikeKind::Poll(poll_state), .. },
         ) => {
             // Second combination: it's a poll edit for a poll. Good.
-            if let Some(new_poll_state) = poll_state.edit(replacement.new_content) {
-                let mut new_item = item.with_content_and_latest_edit(
-                    TimelineItemContent::MsgLike(
-                        content.with_kind(MsgLikeKind::Poll(new_poll_state)),
-                    ),
-                    edit_json,
-                );
-                if is_local_echo && item.edit_send_state.is_none() {
-                    new_item.unedited_kind = Some(Box::new(MsgLikeKind::Poll(poll_state.clone())));
-                }
-                *item = Cow::Owned(new_item);
-            } else {
-                // The poll has ended, so we can't edit it anymore.
-                return false;
-            }
+            let original_encryption_info =
+                item.as_remote().and_then(|remote| remote.encryption_info.clone());
+            let new_poll_state = poll_state.edit(replacement.new_content, original_encryption_info);
+            let new_item = item.with_content_and_latest_edit(
+                TimelineItemContent::MsgLike(content.with_kind(MsgLikeKind::Poll(new_poll_state))),
+                edit_json,
+            );
+            *item = Cow::Owned(new_item);
         }
 
         (edit_kind, _) => {
@@ -1486,7 +1534,8 @@ enum ApplyAggregationResult {
     UpdatedItem,
 
     /// An edit must be included in the edit set and resolved later, using the
-    /// relative position of the edits.
+    /// relative position of the edits. The same goes for the end of a poll, see
+    /// [`resolve_poll`].
     Edit,
 
     /// The item hasn't been modified after applying the aggregation, because it
@@ -1499,12 +1548,6 @@ enum ApplyAggregationResult {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum AggregationError {
-    #[error("trying to end a poll twice")]
-    PollAlreadyEnded,
-
-    #[error("a poll end can't be unapplied")]
-    CantUndoPollEnd,
-
     #[error("a redaction can't be unapplied")]
     CantUndoRedaction,
 
