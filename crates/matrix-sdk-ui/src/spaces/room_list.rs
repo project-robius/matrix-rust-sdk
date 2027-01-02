@@ -1128,6 +1128,7 @@ mod tests {
             name: Some("New room name".to_owned()),
             display_name: "Empty room".to_owned(),
             topic: None,
+            topic_html: None,
             avatar_url: None,
             room_type: None,
             num_joined_members: 0,

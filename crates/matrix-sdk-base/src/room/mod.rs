@@ -478,6 +478,14 @@ impl Room {
         self.info.read().topic().map(ToOwned::to_owned)
     }
 
+    /// Get the HTML version of the room's topic, if it has one.
+    ///
+    /// This is what the sender of the topic wrote, so it must be sanitized
+    /// before showing it.
+    pub fn topic_html(&self) -> Option<String> {
+        self.info.read().topic_html().map(ToOwned::to_owned)
+    }
+
     /// Update the cached user defined notification mode.
     ///
     /// This is automatically recomputed on every successful sync, and the

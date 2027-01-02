@@ -49,7 +49,7 @@ use ruma::{
             redaction::SyncRoomRedactionEvent,
             retention::RoomRetentionEventContent,
             tombstone::PossiblyRedactedRoomTombstoneEventContent,
-            topic::PossiblyRedactedRoomTopicEventContent,
+            topic::{PossiblyRedactedRoomTopicEventContent, RoomTopicEventContent},
         },
         rtc::notification::CallIntent,
         tag::{TagEventContent, TagName, Tags},
@@ -75,7 +75,7 @@ use crate::{
     room::call::CallIntentConsensus,
     store::{IncorrectMutexGuardError, SaveLockedStateStore, StateStoreExt},
     sync::UnreadNotificationsCount,
-    utils::{AnyStateEventEnum, RawStateEventWithKeys},
+    utils::{AnyStateEventEnum, RawStateEventWithKeys, fill_in_topic_block},
 };
 
 /// The default value of the maximum power level.
@@ -399,9 +399,12 @@ impl BaseRoomInfo {
                 }
             }
             (StateEventType::RoomTopic, "") => {
-                if let Some(event) = raw_event.deserialize_as_minimal_event(|any_event| {
+                if let Some(mut event) = raw_event.deserialize_as_minimal_event(|any_event| {
                     as_variant!(any_event, AnyPossiblyRedactedStateEventContent::RoomTopic)
                 }) {
+                    if let Some(topic) = &event.content.topic {
+                        fill_in_topic_block(&mut event.content.topic_block, topic, &raw_event.raw);
+                    }
                     self.topic = Some(event);
                     true
                 } else {
@@ -1155,6 +1158,14 @@ impl RoomInfo {
         self.base_info.topic.as_ref()?.content.topic.as_deref()
     }
 
+    /// Returns the HTML version of this room's topic, if it has one.
+    ///
+    /// This is what the sender of the topic wrote, so it must be sanitized
+    /// before showing it.
+    pub fn topic_html(&self) -> Option<&str> {
+        self.base_info.topic.as_ref()?.content.topic_block.text.find_html()
+    }
+
     /// Get a list of all the valid (non expired) matrixRTC memberships and
     /// associated UserId's in this room.
     ///
@@ -1374,6 +1385,35 @@ impl RoomInfo {
 
             self.data_format_version = 1;
             migrated = true;
+        }
+
+        // An empty block means that the topic was stored before we filled those in,
+        // so we have to read its event again.
+        if self.base_info.topic.as_ref().is_some_and(|topic| {
+            topic.content.topic.is_some() && topic.content.topic_block.text.is_empty()
+        }) {
+            match store.get_state_event_static::<RoomTopicEventContent>(&self.room_id).await {
+                Ok(Some(RawSyncOrStrippedState::Sync(raw_event))) => {
+                    if let Some(mut raw_event) =
+                        RawStateEventWithKeys::try_from_raw_state_event(raw_event.cast())
+                    {
+                        migrated |= self.handle_state_event(&mut raw_event);
+                    }
+                }
+                Ok(Some(RawSyncOrStrippedState::Stripped(raw_event))) => {
+                    if let Some(mut raw_event) =
+                        RawStateEventWithKeys::try_from_raw_state_event(raw_event.cast())
+                    {
+                        migrated |= self.handle_stripped_state_event(&mut raw_event);
+                    }
+                }
+                Ok(None) => {
+                    // Nothing to do.
+                }
+                Err(error) => {
+                    warn!("Failed to load room topic: {error}");
+                }
+            }
         }
 
         migrated
